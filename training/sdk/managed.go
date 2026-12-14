@@ -36,6 +36,8 @@ var DeploymentServingStates = map[string]bool{
 }
 
 type FiretitanProvisioningConfig struct {
+	TrainingTier TrainingTier
+	Optimizer    OptimizerFamily
 	// WaitForTrainerBeforeDeployment disables overlapping trainer and deployment provisioning.
 	WaitForTrainerBeforeDeployment bool
 	BaseModel                      string
@@ -111,6 +113,9 @@ type ManagedDeploymentShapeResolver interface {
 
 func (c FiretitanProvisioningConfig) Normalize() (FiretitanProvisioningConfig, error) {
 	out := c
+	if err := c.TrainingTier.validate(); err != nil {
+		return out, err
+	}
 	mode, err := normalizePromptCache(c.ResetPromptCache)
 	if err != nil {
 		return out, err
@@ -140,6 +145,13 @@ func (c FiretitanProvisioningConfig) Normalize() (FiretitanProvisioningConfig, e
 		} else {
 			out.ProjectionHeadDim = cloneIntPointer(out.ProjectionHeadDim)
 		}
+	}
+	if err := validateOptimizer(out.Optimizer, out.ForwardOnly, TrainerLoraCapacity(out), out.ProjectionHeadDim); err != nil {
+		return out, err
+	}
+	if out.Optimizer == OptimizerDiMuon && (!boolOrDefault(out.TrainMLP, true) ||
+		!boolOrDefault(out.TrainAttn, true) || !boolOrDefault(out.TrainUnembed, true)) {
+		return out, fmt.Errorf("DiMuon requires all LoRA adapter categories")
 	}
 	out.ExtraValues = cloneStringMap(out.ExtraValues)
 	if out.CreateDeployment == nil {
@@ -230,6 +242,7 @@ func ReferenceManagedConfig(config FiretitanProvisioningConfig, policyLoraRank i
 	out.DeploymentID = ""
 	out.CreateDeployment = boolPointer(false)
 	out.ForwardOnly = true
+	out.Optimizer = ""
 	out.MaxLoraRank = nil
 	out.ProjectionHeadDim = nil
 	out.WeightSyncTransport = ""
@@ -504,6 +517,7 @@ func (b *TinkerSamplerBackend) GetSamplingClient(ctx context.Context, tokenizer 
 		b.DeployMgr.InferenceURL,
 		model,
 		b.DeployMgr.APIKey(),
+		b.DeployMgr.samplerCredentials(),
 		WithDeploymentSamplerTokenizer(tokenizer),
 		WithDeploymentSamplerConcurrencyController(controller),
 	)), nil

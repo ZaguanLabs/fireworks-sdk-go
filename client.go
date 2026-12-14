@@ -41,6 +41,7 @@ const (
 )
 
 type Client struct {
+	workloadIdentity  *workloadIdentityAuth
 	apiKey            string
 	accountID         string
 	baseURL           *url.URL
@@ -86,26 +87,31 @@ type clientLifecycle struct {
 type ClientOption func(*clientConfig)
 
 type clientConfig struct {
-	apiKey            string
-	accountID         string
-	baseURL           string
-	baseURLSet        bool
-	httpClient        *http.Client
-	httpClientOwned   bool
-	defaultHeaders    http.Header
-	defaultHeadersAdd bool
-	defaultHeadersSet bool
-	defaultQuery      url.Values
-	defaultQueryAdd   bool
-	defaultQuerySet   bool
-	timeout           time.Duration
-	timeoutSet        bool
-	maxRetries        int
+	tokenExchangeURL    string
+	apiKeySet           bool
+	workloadIdentitySet bool
+	workloadIdentity    *WorkloadIdentity
+	apiKey              string
+	accountID           string
+	baseURL             string
+	baseURLSet          bool
+	httpClient          *http.Client
+	httpClientOwned     bool
+	defaultHeaders      http.Header
+	defaultHeadersAdd   bool
+	defaultHeadersSet   bool
+	defaultQuery        url.Values
+	defaultQueryAdd     bool
+	defaultQuerySet     bool
+	timeout             time.Duration
+	timeoutSet          bool
+	maxRetries          int
 }
 
 func WithAPIKey(apiKey string) ClientOption {
 	return func(c *clientConfig) {
 		c.apiKey = apiKey
+		c.apiKeySet = true
 	}
 }
 
@@ -213,14 +219,19 @@ func NewClient(opts ...ClientOption) (*Client, error) {
 			opt(&cfg)
 		}
 	}
+	if cfg.tokenExchangeURL != "" && cfg.workloadIdentity != nil {
+		id := *cfg.workloadIdentity
+		id.TokenExchangeURL = cfg.tokenExchangeURL
+		cfg.workloadIdentity = &id
+	}
 	if err := validateDefaultOptionModes(cfg); err != nil {
 		return nil, err
 	}
 
-	if cfg.apiKey == "" {
+	if cfg.apiKey == "" && cfg.workloadIdentity == nil {
 		cfg.apiKey = os.Getenv("FIREWORKS_API_KEY")
 	}
-	if cfg.apiKey == "" {
+	if cfg.apiKey == "" && cfg.workloadIdentity == nil {
 		return nil, &Error{Message: "the api_key client option must be set either by passing WithAPIKey to NewClient or by setting the FIREWORKS_API_KEY environment variable"}
 	}
 
@@ -270,7 +281,12 @@ func NewClient(opts ...ClientOption) (*Client, error) {
 		cfg.httpClientOwned = true
 	}
 
+	auth, err := newWorkloadIdentityAuth(cfg.workloadIdentity, cfg.apiKey, parsedBaseURL, httpClient)
+	if err != nil {
+		return nil, err
+	}
 	c := &Client{
+		workloadIdentity:  auth,
 		apiKey:            cfg.apiKey,
 		accountID:         cfg.accountID,
 		baseURL:           parsedBaseURL,
@@ -308,15 +324,29 @@ func (c *Client) WithOptions(opts ...ClientOption) (*Client, error) {
 		timeout:         c.timeout,
 		maxRetries:      c.maxRetries,
 	}
+	if c.workloadIdentity != nil {
+		cfg.workloadIdentity = &c.workloadIdentity.config
+	}
 	for _, opt := range opts {
 		if opt != nil {
 			opt(&cfg)
 		}
 	}
+	if cfg.apiKeySet && !cfg.workloadIdentitySet {
+		cfg.workloadIdentity = nil
+	}
+	if cfg.workloadIdentitySet && !cfg.apiKeySet {
+		cfg.apiKey = ""
+	}
+	if cfg.tokenExchangeURL != "" && cfg.workloadIdentity != nil {
+		id := *cfg.workloadIdentity
+		id.TokenExchangeURL = cfg.tokenExchangeURL
+		cfg.workloadIdentity = &id
+	}
 	if err := validateDefaultOptionModes(cfg); err != nil {
 		return nil, err
 	}
-	if cfg.apiKey == "" {
+	if cfg.apiKey == "" && cfg.workloadIdentity == nil {
 		return nil, &Error{Message: "the api_key client option must be set either by passing WithAPIKey to NewClient or by setting the FIREWORKS_API_KEY environment variable"}
 	}
 	if cfg.baseURL == "" {
@@ -342,7 +372,16 @@ func (c *Client) WithOptions(opts ...ClientOption) (*Client, error) {
 		return nil, fmt.Errorf("fireworks: invalid base URL: %w", err)
 	}
 
+	auth := c.workloadIdentity
+	if auth == nil || cfg.workloadIdentity != &auth.config || cfg.baseURL != c.baseURL.String() || cfg.httpClient != c.httpClient || cfg.apiKey != "" {
+		auth, err = newWorkloadIdentityAuth(cfg.workloadIdentity, cfg.apiKey, parsedBaseURL, cfg.httpClient)
+		if err != nil {
+			return nil, err
+		}
+	}
+
 	clone := &Client{
+		workloadIdentity:  auth,
 		apiKey:            cfg.apiKey,
 		accountID:         cfg.accountID,
 		baseURL:           parsedBaseURL,
@@ -524,7 +563,9 @@ func (c *Client) newRequestWithReader(ctx context.Context, method, path string, 
 		req.Header.Set("Content-Type", contentType)
 	}
 	req.Header.Set("User-Agent", "Fireworks/Go "+Version)
-	req.Header.Set("Authorization", "Bearer "+c.apiKey)
+	if c.workloadIdentity == nil {
+		req.Header.Set("Authorization", "Bearer "+c.apiKey)
+	}
 	req.Header.Set("X-Stainless-Async", "false")
 	readTimeout := c.timeout
 	if reqOpts.Timeout > 0 {
@@ -553,6 +594,17 @@ func (c *Client) newRequestWithReader(ctx context.Context, method, path string, 
 	}
 	if strings.EqualFold(method, http.MethodGet) {
 		req.Header.Del("Content-Type")
+	}
+
+	if c.workloadIdentity != nil {
+		if !setsAuthorization(c.defaultHeaders) && !setsAuthorization(reqOpts.Headers) && sameOrigin(req.URL, c.baseURL) {
+			token, err := c.workloadIdentity.token(ctx)
+			if err != nil {
+				return nil, err
+			}
+			req.Header.Set("Authorization", "Bearer "+token)
+			req = req.WithContext(context.WithValue(req.Context(), workloadIdentityRequestKey{}, true))
+		}
 	}
 
 	return req, nil
@@ -686,7 +738,7 @@ func (c *Client) doResponse(req *http.Request, maxRetries int, followRedirects b
 			}
 		}
 
-		resp, err := c.httpClientForRequest(followRedirects).Do(attemptReq)
+		resp, err := c.sendRequest(attemptReq, followRedirects, attempt < retries && attempt == 0)
 		if err != nil {
 			lastErr = err
 			if attempt < retries && shouldRetryError(err) {
@@ -1163,7 +1215,7 @@ func (c *Client) Raw(ctx context.Context, method, path string, body any, opts ..
 		}
 		return nil, err
 	}
-	resp, err := c.httpClientForRequest(followRedirects(reqOpts)).Do(req)
+	resp, err := c.sendRequest(req, followRedirects(reqOpts), false)
 	if err != nil {
 		if cancel != nil {
 			cancel()

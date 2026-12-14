@@ -314,6 +314,7 @@ func (s *WeightSyncer) GetDeploymentSampler(ctx context.Context, tokenizer Deplo
 		s.DeployMgr.InferenceURL,
 		model,
 		s.DeployMgr.APIKey(),
+		s.DeployMgr.samplerCredentials(),
 		WithDeploymentSamplerTokenizer(tokenizer),
 	), nil
 }

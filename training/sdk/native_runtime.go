@@ -13,13 +13,16 @@ import (
 	"strings"
 	"sync"
 	"time"
+
+	"github.com/ZaguanLabs/fireworks-sdk-go"
 )
 
-// NativeTrainingRuntime implements the owned JSON training protocol directly.
-// It can be used as CreateFiretitanTrainingClientOptions.ComputeBackend.
 var regexpTrainingSessionName = regexp.MustCompile(`^accounts/[^/]+/trainingSessions/ts-[A-Za-z0-9-]+$`)
 
+// NativeTrainingRuntime negotiates the training protocol with each trainer.
 type NativeTrainingRuntime struct {
+	sessionWire      trainerWire
+	modelWires       sync.Map
 	REST             *TrainingRestClient
 	SessionID        string
 	PollInterval     time.Duration
@@ -53,14 +56,20 @@ func (r *NativeTrainingRuntime) Request(ctx context.Context, method, operation s
 		return nil, fmt.Errorf("invalid training operation")
 	}
 	if method == http.MethodPost && operation == "retrieve_future" {
-		return r.retrieveFuture(ctx, body, 45*time.Second)
+		m, _ := body.(map[string]any)
+		return r.pollFuture(ctx, body, 45*time.Second, r.route(operation, stringFromAny(m["model_id"])).version.Load() == 2, "")
 	}
+	m, _ := body.(map[string]any)
+	out, _, err := r.callTrainer(ctx, method, operation, body, "", r.route(operation, stringFromAny(m["model_id"])))
+	return out, err
+}
+func (r *NativeTrainingRuntime) requestJSON(ctx context.Context, method, operation string, body any, headers map[string]string) (map[string]any, error) {
 	var response *http.Response
 	var err error
 	if method == http.MethodGet {
-		response, err = r.REST.Get(ctx, "/api/v1/"+operation, nil)
+		response, err = r.REST.Get(ctx, "/api/v1/"+operation, headers)
 	} else {
-		response, err = r.REST.Post(ctx, "/api/v1/"+operation, body, nil)
+		response, err = r.REST.Post(ctx, "/api/v1/"+operation, body, headers)
 	}
 	if err != nil {
 		return nil, err
@@ -73,6 +82,34 @@ func (r *NativeTrainingRuntime) Request(ctx context.Context, method, operation s
 	return decodeTrainingResponse(response, data)
 }
 
+// ReadWeightsInfo returns checkpoint configuration from the serverless metadata API.
+func (r *NativeTrainingRuntime) ReadWeightsInfo(ctx context.Context, path string) (WeightsInfo, error) {
+	if strings.TrimSpace(path) == "" {
+		return WeightsInfo{}, fmt.Errorf("checkpoint path is required")
+	}
+	result, err := r.Request(ctx, http.MethodPost, "weights_info", map[string]string{"tinker_path": path})
+	if err != nil {
+		return WeightsInfo{}, err
+	}
+	var info struct {
+		WeightsInfo
+		OptimizerConfig *struct {
+			Type OptimizerFamily `json:"type"`
+		} `json:"optimizer_config"`
+	}
+	data, err := json.Marshal(result)
+	if err != nil {
+		return WeightsInfo{}, err
+	}
+	if err := json.Unmarshal(data, &info); err != nil {
+		return WeightsInfo{}, err
+	}
+	if info.OptimizerConfig != nil {
+		info.WeightsInfo.Optimizer = info.OptimizerConfig.Type
+	}
+	return info.WeightsInfo, nil
+}
+
 func decodeTrainingResponse(response *http.Response, data []byte) (map[string]any, error) {
 	var result map[string]any
 	if len(data) > 0 {
@@ -81,6 +118,9 @@ func decodeTrainingResponse(response *http.Response, data []byte) (map[string]an
 		}
 	}
 	if response.StatusCode < 200 || response.StatusCode >= 300 {
+		if refusal := tierRefusal(data, response.StatusCode); refusal != nil {
+			return nil, refusal
+		}
 		return result, &NativeTrainingError{Status: response.StatusCode, RequestID: response.Header.Get("X-Request-Id"), Message: ParseAPIErrorBody(data)}
 	}
 	if result == nil {
@@ -91,22 +131,21 @@ func decodeTrainingResponse(response *http.Response, data []byte) (map[string]an
 
 // A large future may download for longer than the header or per-read timeout.
 func (r *NativeTrainingRuntime) retrieveFuture(ctx context.Context, body any, idle time.Duration) (map[string]any, error) {
-	payload, err := json.Marshal(body)
-	if err != nil {
-		return nil, err
-	}
+	return r.pollFuture(ctx, body, idle, false, "")
+}
+func (r *NativeTrainingRuntime) readFuture(ctx context.Context, path string, headers map[string]string, payload []byte, idle time.Duration, v2 bool, operation string) (map[string]any, error) {
 	attempt, cancel := context.WithCancelCause(ctx)
 	defer cancel(nil)
-	req, err := http.NewRequestWithContext(attempt, http.MethodPost, r.REST.BaseURL()+"/api/v1/retrieve_future", bytes.NewReader(payload))
+	req, err := http.NewRequestWithContext(attempt, http.MethodPost, r.REST.BaseURL()+path, bytes.NewReader(payload))
 	if err != nil {
 		return nil, err
 	}
-	req.Header = r.REST.Headers(nil)
+	req.Header = r.REST.Headers(headers)
 	client := *r.REST.httpClient
 	client.Timeout = 0
 	timer := time.AfterFunc(idle, func() { cancel(context.DeadlineExceeded) })
 	defer timer.Stop()
-	resp, err := client.Do(req)
+	resp, err := r.REST.credentials.do(&client, req)
 	if err != nil {
 		if cause := context.Cause(attempt); cause != nil {
 			return nil, cause
@@ -132,14 +171,32 @@ func (r *NativeTrainingRuntime) retrieveFuture(ctx context.Context, body any, id
 			return nil, err
 		}
 	}
+	if v2 {
+		return decodeProtobuf(resp, data.Bytes(), "retrieve_future", operation)
+	}
 	return decodeTrainingResponse(resp, data.Bytes())
 }
 
 func (r *NativeTrainingRuntime) submit(ctx context.Context, operation string, body map[string]any) (map[string]any, error) {
-	result, err := r.Request(ctx, http.MethodPost, operation, body)
+	return r.submitTier(ctx, operation, body, "")
+}
+func (r *NativeTrainingRuntime) submitTier(ctx context.Context, operation string, body map[string]any, tier TrainingTier) (map[string]any, error) {
+	if r == nil || r.REST == nil {
+		return nil, fmt.Errorf("native training runtime requires a REST client")
+	}
+	route := r.route(operation, stringFromAny(body["model_id"]))
+	result, v2, err := r.callTrainer(ctx, http.MethodPost, operation, body, tier, route)
 	if err != nil {
 		return nil, err
 	}
+	if operation == "create_model" && isServerlessGatewayURL(r.REST.BaseURL()) {
+		defer func() {
+			if id := stringFromAny(result["model_id"]); id != "" {
+				r.modelWires.Store(id, route)
+			}
+		}()
+	}
+	var progress trainingProgress
 	id, _ := result["request_id"].(string)
 	if id == "" {
 		return result, nil
@@ -152,7 +209,10 @@ func (r *NativeTrainingRuntime) submit(ctx context.Context, operation string, bo
 		if model != "" {
 			poll["model_id"] = model
 		}
-		result, err = r.Request(ctx, http.MethodPost, "retrieve_future", poll)
+		result, err = r.pollFuture(ctx, poll, 45*time.Second, v2, operation)
+		if err == nil {
+			progress.log(operation, id, body, result)
+		}
 		delay := r.PollInterval
 		if delay <= 0 {
 			delay = time.Second
@@ -187,6 +247,10 @@ func (r *NativeTrainingRuntime) submit(ctx context.Context, operation string, bo
 			allowMetadata = false
 		case result["type"] != "try_again":
 			if message, exists := result["error"]; exists {
+				data, _ := json.Marshal(result)
+				if refusal := tierRefusal(data, 200); refusal != nil {
+					return nil, refusal
+				}
 				return nil, &NativeTrainingError{Status: 200, RequestID: id, Category: stringFromAny(result["category"]), Message: fmt.Sprint(message)}
 			}
 			return result, nil
@@ -226,9 +290,15 @@ func decodeNativeResult[T any](result map[string]any, err error) (T, error) {
 }
 
 func (r *NativeTrainingRuntime) CreateModel(ctx context.Context, config FiretitanProvisioningConfig, metadata map[string]string) (CreateModelResponse, error) {
+	if err := config.TrainingTier.validate(); err != nil {
+		return CreateModelResponse{}, err
+	}
+	if config.TrainingTier != "" && !isServerlessGatewayURL(r.REST.BaseURL()) {
+		return CreateModelResponse{}, fmt.Errorf("training tier is only supported for serverless training")
+	}
 	r.mu.Lock()
 	if r.SessionID == "" {
-		result, err := r.Request(ctx, http.MethodPost, "create_session", map[string]any{"type": "create_session", "tags": []string{}, "user_metadata": nil, "sdk_version": "1.2.39"})
+		result, err := r.Request(ctx, http.MethodPost, "create_session", map[string]any{"type": "create_session", "tags": []string{}, "user_metadata": nil, "sdk_version": fireworks.Version})
 		if err != nil {
 			r.mu.Unlock()
 			return CreateModelResponse{}, err
@@ -251,20 +321,65 @@ func (r *NativeTrainingRuntime) CreateModel(ctx context.Context, config Firetita
 	} else if config.LoraRank == 0 {
 		body["lora_config"] = nil
 	}
-	return decodeNativeResult[CreateModelResponse](r.submit(ctx, "create_model", body))
+	return decodeNativeResult[CreateModelResponse](r.submitTier(ctx, "create_model", body, config.TrainingTier))
 }
 func (r *NativeTrainingRuntime) Forward(ctx context.Context, options ForwardBackwardOptions) (ForwardBackwardOutput, error) {
-	body := options.ForwardRequestBody()
-	body["seq_id"] = r.nextSequence(options.ModelID)
-	return decodeNativeResult[ForwardBackwardOutput](r.submit(ctx, "forward", body))
+	return r.compute(ctx, "forward", options)
 }
 func (r *NativeTrainingRuntime) ForwardBackward(ctx context.Context, options ForwardBackwardOptions) (ForwardBackwardOutput, error) {
+	return r.compute(ctx, "forward_backward", options)
+}
+func (r *NativeTrainingRuntime) compute(ctx context.Context, op string, options ForwardBackwardOptions) (ForwardBackwardOutput, error) {
+	normalized, err := normalizeLossValue(options.LossFnConfig)
+	if err != nil {
+		return ForwardBackwardOutput{}, err
+	}
+	options.LossFnConfig, _ = normalized.(map[string]any)
 	body := options.RequestBody()
-	body["seq_id"] = r.nextSequence(options.ModelID)
-	return decodeNativeResult[ForwardBackwardOutput](r.submit(ctx, "forward_backward", body))
+	if op == "forward" {
+		body = options.ForwardRequestBody()
+	}
+	// Allocate a sequence only after validation. A gap stalls the trainer.
+	delete(body, "seq_id")
+	result, err := r.submit(ctx, op, body)
+	if err != nil {
+		return ForwardBackwardOutput{}, err
+	}
+	outputs, ok := result["loss_fn_outputs"].([]map[string]TensorData)
+	if !ok {
+		return decodeNativeResult[ForwardBackwardOutput](result, nil)
+	}
+	// Do not re-encode protobuf results as JSON. Log probabilities may be -Inf.
+	metrics, _ := result["metrics"].(map[string]float64)
+	out := ForwardBackwardOutput{LossFnOutputType: stringFromAny(result["loss_fn_output_type"]), Metrics: metrics, LossFnOutputs: make([]map[string]any, len(outputs))}
+	for i, tensors := range outputs {
+		row := map[string]any{}
+		for name, tensor := range tensors {
+			m := map[string]any{"dtype": tensor.DType, "data": tensor.Data}
+			if len(tensor.Shape) > 0 {
+				m["shape"] = tensor.Shape
+			}
+			row[name] = m
+		}
+		out.LossFnOutputs[i] = row
+	}
+	return out, nil
 }
 func (r *NativeTrainingRuntime) OptimStep(ctx context.Context, options OptimStepOptions) (map[string]any, error) {
-	body := map[string]any{"type": "optim_step", "model_id": options.ModelID, "seq_id": r.nextSequence(options.ModelID), "adam_params": options.AdamParams}
+	if options.OptimizerParams != nil {
+		if options.AdamParams != nil {
+			return nil, fmt.Errorf("provide one set of optimizer step parameters")
+		}
+		if err := validateDimuonParams(options.OptimizerParams); err != nil {
+			return nil, err
+		}
+	}
+	body := map[string]any{"type": "optim_step", "model_id": options.ModelID}
+	if options.OptimizerParams != nil {
+		body["optimizer_params"] = options.OptimizerParams
+	} else {
+		body["adam_params"] = options.AdamParams
+	}
 	if options.GradAccumulationNormalization != "" {
 		body["grad_accumulation_normalization"] = options.GradAccumulationNormalization
 	}

@@ -1,11 +1,12 @@
 package sdk
 
 type SupportedModel struct {
-	ModelName string
+	ModelName        string `json:"model_name"`
+	MaxContextLength *int   `json:"max_context_length,omitempty"`
 }
 
 type ServerCapabilitiesResponse struct {
-	SupportedModels []SupportedModel
+	SupportedModels []SupportedModel `json:"supported_models"`
 }
 
 type TrainingRunsResponse struct {

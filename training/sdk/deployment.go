@@ -239,7 +239,11 @@ func (m *DeploymentManager) HotloadHeaders(ctx context.Context, deploymentID, ba
 	if len(cmekResource) > 0 && cmekResource[0] != "" {
 		extra[HotloadCMEKResourceHeader] = cmekResource[0]
 	}
-	return m.Headers(extra), nil
+	headers := m.Headers(extra)
+	if err := m.credentials.apply(ctx, headers); err != nil {
+		return nil, err
+	}
+	return headers, nil
 }
 
 func (m *DeploymentManager) GetDeployment(ctx context.Context, deploymentID string) (map[string]any, error) {
@@ -1036,7 +1040,7 @@ func (m *DeploymentManager) ProbeInference(ctx context.Context, model string) bo
 		return false
 	}
 	req.Header = m.Headers(map[string]string{"Authorization": "Bearer " + m.APIKey()})
-	resp, err := m.httpClient.Do(req)
+	resp, err := m.credentials.do(m.httpClient, req)
 	if err != nil {
 		return false
 	}
@@ -1132,7 +1136,7 @@ func (m *DeploymentManager) gatewayJSON(ctx context.Context, method, rawURL stri
 	if body != nil && req.Header.Get("Content-Type") == "" {
 		req.Header.Set("Content-Type", "application/json")
 	}
-	resp, err := m.httpClient.Do(req)
+	resp, err := m.credentials.do(m.httpClient, req)
 	if err != nil {
 		return gatewayJSONResponse{}, err
 	}

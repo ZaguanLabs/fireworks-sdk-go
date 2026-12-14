@@ -20,6 +20,14 @@ func TestReservedTrainingSessionBindsFreshCounters(t *testing.T) {
 	state.Store("")
 	var modelCount atomic.Int32
 	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		// This fixture represents a JSON-only trainer.
+		if r.URL.Path == "/training/v1/serverless/api/v2/create_model" {
+			if r.Header.Get(acceptTraining) != "v2" || !isProtobuf(r.Header) {
+				t.Error("invalid v2 probe")
+			}
+			http.NotFound(w, r)
+			return
+		}
 		var body map[string]any
 		if r.Method == http.MethodPost {
 			if err := json.NewDecoder(r.Body).Decode(&body); err != nil {

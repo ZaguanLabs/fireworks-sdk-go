@@ -4,12 +4,15 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"log/slog"
+	"os"
 	"strings"
 	"sync"
 	"time"
 )
 
 type FiretitanServiceClientOptions struct {
+	WorkloadIdentity  *WorkloadIdentity
 	AdditionalHeaders map[string]string
 
 	APIKey              string
@@ -24,7 +27,8 @@ type FiretitanServiceClientOptions struct {
 }
 
 type FiretitanServiceClient struct {
-	AdditionalHeaders map[string]string
+	DefaultTrainingTier TrainingTier
+	AdditionalHeaders   map[string]string
 
 	reservedRuntime           *NativeTrainingRuntime
 	stopHeartbeat             context.CancelFunc
@@ -60,10 +64,25 @@ func NewFiretitanServiceClient(opts FiretitanServiceClientOptions) (*FiretitanSe
 	if err != nil {
 		return nil, err
 	}
+	if opts.BaseURL == "" && opts.FireworksClient == nil && opts.WorkloadIdentity != nil {
+		opts.BaseURL = os.Getenv("TINKER_BASE_URL")
+	}
 	managedBaseURL := strings.TrimRight(FireworksBaseURL(opts.BaseURL), "/")
 	fireworks := opts.FireworksClient
 	if fireworks == nil {
-		fireworks = NewFireworksClient(FireworksAPIKey(opts.APIKey), fireworksAPIRootURL(managedBaseURL))
+		key := opts.APIKey
+		var auth []TrainingRestClientOption
+		if opts.WorkloadIdentity != nil {
+			auth = append(auth, WithTrainingWorkloadIdentity(*opts.WorkloadIdentity))
+		} else {
+			key = FireworksAPIKey(key)
+		}
+		fireworks = NewFireworksClient(key, fireworksAPIRootURL(managedBaseURL), auth...)
+		if err := fireworks.credentials.err; err != nil {
+			return nil, err
+		}
+	} else if opts.WorkloadIdentity != nil {
+		return nil, fmt.Errorf("configure workload identity on the supplied Fireworks client")
 	} else if strings.TrimSpace(opts.BaseURL) == "" {
 		managedBaseURL = strings.TrimRight(fireworks.BaseURL(), "/")
 	}
@@ -75,7 +94,12 @@ func NewFiretitanServiceClient(opts FiretitanServiceClientOptions) (*FiretitanSe
 	if now == nil {
 		now = time.Now
 	}
+	tier, err := defaultTrainingTier(managedBaseURL, opts.AdditionalHeaders)
+	if err != nil {
+		return nil, err
+	}
 	client := &FiretitanServiceClient{
+		DefaultTrainingTier: tier,
 		AdditionalHeaders:   serverlessCallerHeaders(opts.AdditionalHeaders),
 		Config:              config,
 		ServerlessSessionID: strings.TrimSpace(opts.TrainingSessionID),
@@ -541,7 +565,7 @@ func (c *FiretitanServiceClient) newServerlessSamplingClient(model string, token
 	}
 	headers := serverlessCallerHeaders(c.AdditionalHeaders)
 	headers["X-Session-Affinity"] = model
-	opts := []DeploymentSamplerOption{WithDeploymentSamplerAdditionalHeaders(headers)}
+	opts := []DeploymentSamplerOption{c.Fireworks.samplerCredentials(), WithDeploymentSamplerAdditionalHeaders(headers)}
 	if tokenizer != nil {
 		opts = append(opts, WithDeploymentSamplerTokenizer(tokenizer))
 	}
@@ -592,6 +616,9 @@ func (c *FiretitanServiceClient) CreateDeploymentSamplerForModel(_ context.Conte
 		apiKey = c.Fireworks.APIKey()
 	}
 	var samplerOpts []DeploymentSamplerOption
+	if c.Fireworks != nil {
+		samplerOpts = append(samplerOpts, c.Fireworks.samplerCredentials())
+	}
 	if tokenizer != nil {
 		samplerOpts = append(samplerOpts, WithDeploymentSamplerTokenizer(tokenizer))
 	}
@@ -619,7 +646,7 @@ func (c *FiretitanServiceClient) CreateInferenceDeploymentSampler(ctx context.Co
 		concrete = c.ProvisionedHandle.ConcreteDeploymentManager
 	}
 	if deployment == nil && c.Fireworks != nil {
-		concrete = NewDeploymentManager(c.Fireworks.APIKey(), c.Fireworks.BaseURL())
+		concrete = NewDeploymentManager(c.Fireworks.APIKey(), c.Fireworks.BaseURL(), c.Fireworks.deploymentCredentials())
 		deployment = concrete
 	}
 	if deployment == nil {
@@ -683,6 +710,8 @@ func (c *FiretitanServiceClient) CreateInferenceDeploymentSampler(ctx context.Co
 }
 
 type CreateFiretitanTrainingClientOptions struct {
+	TrainingTier               TrainingTier
+	Optimizer                  OptimizerFamily
 	ProjectionHeadDim          *int
 	LoraInitMethod             string
 	ModelCreationResponse      *CreateModelResponse
@@ -725,6 +754,7 @@ type TrainingAdapterLoader interface {
 }
 
 type OptimStepOptions struct {
+	OptimizerParams               *DimuonParams
 	ModelID                       string
 	SeqID                         int
 	AdamParams                    any
@@ -756,6 +786,8 @@ type TrainingComputeBackend interface {
 type WeightsInfoProvider func(context.Context, string) (WeightsInfo, error)
 
 type CreateTrainingClientFromStateOptions struct {
+	TrainingTier        TrainingTier
+	Optimizer           OptimizerFamily
 	ProjectionHeadDim   *int
 	UserMetadata        map[string]string
 	WeightsAccessToken  *string
@@ -869,6 +901,27 @@ func (c *FiretitanServiceClient) CreateTrainingClient(ctx context.Context, opts 
 		}
 		config = normalized
 	}
+	if opt.TrainingTier != "" {
+		config.TrainingTier = opt.TrainingTier
+	}
+	if config.TrainingTier == "" {
+		config.TrainingTier = c.DefaultTrainingTier
+	}
+	if err := config.TrainingTier.validate(); err != nil {
+		return nil, err
+	}
+	if config.TrainingTier != "" && (!isServerlessGatewayURL(c.ManagedBaseURL) || c.ManagedHandle != nil || config.TrainerJobID != "" || config.MaxLoraRank != nil || config.TrainingShapeID != "") {
+		return nil, fmt.Errorf("training tier is only supported for serverless training")
+	}
+	if opt.Optimizer != "" {
+		if config.ForwardOnly {
+			return nil, fmt.Errorf("forward-only models cannot select an optimizer")
+		}
+		if (c.ManagedHandle != nil || c.Config.TrainerJobID != "") && optimizerFamily(config.Optimizer) != opt.Optimizer {
+			return nil, fmt.Errorf("model optimizer must match the trainer optimizer")
+		}
+		config.Optimizer = opt.Optimizer
+	}
 	if opt.ProjectionHeadDim != nil && *opt.ProjectionHeadDim != 0 {
 		if *opt.ProjectionHeadDim < 0 {
 			return nil, fmt.Errorf("projection_head_dim must be non-negative")
@@ -923,8 +976,17 @@ func (c *FiretitanServiceClient) CreateTrainingClient(ctx context.Context, opts 
 	if opt.LoraAlpha != nil && (config.LoraAlpha == nil || *opt.LoraAlpha != *config.LoraAlpha) {
 		return nil, fmt.Errorf("lora_alpha is fixed by service configuration")
 	}
+	if err := validateOptimizer(config.Optimizer, config.ForwardOnly, config.LoraRank, config.ProjectionHeadDim); err != nil {
+		return nil, err
+	}
+	if config.Optimizer == OptimizerDiMuon && (!boolOrDefault(config.TrainMLP, true) ||
+		!boolOrDefault(config.TrainAttn, true) || !boolOrDefault(config.TrainUnembed, true)) {
+		return nil, fmt.Errorf("DiMuon requires all LoRA adapter categories")
+	}
+	var registration *TrainingClientKey
 	if !opt.SkipRegistry && !multiModel {
 		key := ManagedTrainingClientKey(config)
+		registration = &key
 		if err := c.Registry.Add(key); err != nil {
 			return nil, err
 		}
@@ -971,7 +1033,17 @@ func (c *FiretitanServiceClient) CreateTrainingClient(ctx context.Context, opts 
 	} else if creator, ok := opt.ComputeBackend.(TrainingModelCreator); ok && client.ModelID == "" {
 		response, err := creator.CreateModel(ctx, config, client.UserMetadata)
 		if err != nil {
+			if registration != nil {
+				c.Registry.forget(*registration)
+			}
 			return nil, err
+		}
+		if isServerlessGatewayURL(c.ManagedBaseURL) {
+			tier := string(config.TrainingTier)
+			if tier == "" {
+				tier = "server default"
+			}
+			slog.Info("Created model", "model_id", response.ModelID, "training_tier", tier)
 		}
 		client.ApplyModelCreationResponse(response)
 	}
@@ -1133,23 +1205,34 @@ func (c *FiretitanServiceClient) CreateTrainingClientFromWeightsInfo(ctx context
 	if err != nil {
 		return nil, err
 	}
+	var opt CreateTrainingClientFromStateOptions
+	if len(opts) > 0 {
+		opt = opts[0]
+	}
 	config := c.Config
 	config.BaseModel = plan.BaseModel
+	family := info.Optimizer
+	if opt.Optimizer != "" {
+		family = opt.Optimizer
+	}
+	if family != "" {
+		if (c.ManagedHandle != nil || c.Config.TrainerJobID != "") && optimizerFamily(config.Optimizer) != family {
+			return nil, fmt.Errorf("checkpoint optimizer must match the trainer optimizer")
+		}
+		config.Optimizer = family
+	}
 	config.LoraRank = plan.LoraRank
 	config.ProjectionHeadDim = cloneIntPointer(info.ProjectionHeadDim)
 	config.TrainUnembed = boolPointer(plan.TrainUnembed)
 	config.TrainMLP = boolPointer(plan.TrainMLP)
 	config.TrainAttn = boolPointer(plan.TrainAttn)
 
-	var opt CreateTrainingClientFromStateOptions
-	if len(opts) > 0 {
-		opt = opts[0]
-	}
 	if opt.ProjectionHeadDim != nil {
 		config.ProjectionHeadDim = cloneIntPointer(opt.ProjectionHeadDim)
 	}
 	return c.CreateTrainingClient(ctx, CreateFiretitanTrainingClientOptions{
 		ConfigOverride: &config,
+		TrainingTier:   opt.TrainingTier,
 		UserMetadata:   opt.UserMetadata,
 		StateBackend:   opt.StateBackend,
 		AdapterLoader:  opt.AdapterLoader,
@@ -1188,7 +1271,7 @@ func (c *FiretitanServiceClient) createTrainingClientFromState(ctx context.Conte
 		return nil, fmt.Errorf("path must be a non-empty string")
 	}
 	stateBackend := opt.StateBackend
-	if stateBackend == nil {
+	if stateBackend == nil && c.reservedRuntime == nil {
 		return nil, fmt.Errorf("CreateTrainingClientFromState requires a StateBackend")
 	}
 
@@ -1201,11 +1284,33 @@ func (c *FiretitanServiceClient) createTrainingClientFromState(ctx context.Conte
 		if err != nil {
 			return nil, err
 		}
+	} else if c.reservedRuntime != nil {
+		var err error
+		info, err = c.reservedRuntime.ReadWeightsInfo(ctx, path)
+		if err != nil {
+			return nil, err
+		}
+	} else if strings.HasSuffix(c.ManagedBaseURL, "/training/v1/serverless") && c.Fireworks != nil {
+		rest := NewTrainingRestClient(c.Fireworks.APIKey(), c.ManagedBaseURL, c.Fireworks.shareCredentials(), WithTrainingAdditionalHeaders(serverlessCallerHeaders(c.AdditionalHeaders)))
+		defer rest.httpClient.CloseIdleConnections()
+		var err error
+		info, err = NewNativeTrainingRuntime(rest, "").ReadWeightsInfo(ctx, path)
+		if err != nil {
+			return nil, err
+		}
 	} else {
 		info = WeightsInfoFromManagedConfig(c.Config)
 	}
+	if !withOptimizer {
+		// Respect the service or the caller when resetting optimizer state.
+		info.Optimizer = ""
+	} else if opt.Optimizer != "" && opt.Optimizer != optimizerFamily(info.Optimizer) {
+		return nil, fmt.Errorf("full-state resume requires the checkpoint optimizer")
+	}
 
 	client, err := c.CreateTrainingClientFromWeightsInfo(ctx, info, CreateTrainingClientFromStateOptions{
+		Optimizer:         opt.Optimizer,
+		TrainingTier:      opt.TrainingTier,
 		ProjectionHeadDim: opt.ProjectionHeadDim,
 		UserMetadata:      opt.UserMetadata,
 		StateBackend:      stateBackend,
@@ -1282,6 +1387,19 @@ func (c *FiretitanTrainingClient) OptimStepExt(ctx context.Context, adamParams a
 	if err != nil {
 		return nil, err
 	}
+	dimuon, _ := adamParams.(*DimuonParams)
+	if value, ok := adamParams.(DimuonParams); ok {
+		dimuon = &value
+	}
+	if (optimizerFamily(c.Config.Optimizer) == OptimizerDiMuon) != (dimuon != nil) {
+		return nil, fmt.Errorf("optimizer step parameters must match the model optimizer")
+	}
+	if dimuon != nil {
+		adamParams = nil
+		if err := validateDimuonParams(dimuon); err != nil {
+			return nil, err
+		}
+	}
 	gradNormMode, err := NormalizeGradNormMetricsMode(opts.EmitGradNormMetrics)
 	if err != nil {
 		return nil, err
@@ -1293,6 +1411,7 @@ func (c *FiretitanTrainingClient) OptimStepExt(ctx context.Context, adamParams a
 		ModelID:                       c.ModelID,
 		SeqID:                         c.RequestSeqID,
 		AdamParams:                    adamParams,
+		OptimizerParams:               dimuon,
 		GradAccumulationNormalization: normalization,
 		EmitGradNormMetrics:           gradNormMode,
 	})

@@ -79,6 +79,7 @@ func TrainingRunMetadataFromManagedConfig(config FiretitanProvisioningConfig, us
 
 func WeightsInfoFromManagedConfig(config FiretitanProvisioningConfig) WeightsInfo {
 	info := WeightsInfo{
+		Optimizer:         config.Optimizer,
 		ProjectionHeadDim: cloneIntPointer(config.ProjectionHeadDim),
 		BaseModel:         config.BaseModel,
 		IsLora:            config.LoraRank > 0,

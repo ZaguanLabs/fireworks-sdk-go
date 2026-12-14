@@ -24,6 +24,7 @@ var (
 )
 
 type TrainingRestClient struct {
+	credentials                  *trainingCredentials
 	serverlessSupervised409Retry atomic.Bool
 	apiKey                       string
 	accountMu                    sync.Mutex
@@ -79,6 +80,10 @@ func NewTrainingRestClient(apiKey, baseURL string, opts ...TrainingRestClientOpt
 	if c.httpClient == nil {
 		c.httpClient = trainingHTTPClient(c.baseVerifySSL, time.Minute)
 	}
+	if c.credentials == nil {
+		c.credentials = &trainingCredentials{}
+	}
+	c.credentials.once.Do(func() { c.credentials.init(apiKey, c.baseURL, c.httpClient) })
 	return c
 }
 
@@ -97,7 +102,7 @@ func ShouldVerifySSL(rawURL string) bool {
 }
 
 func (c *TrainingRestClient) APIKey() string {
-	return c.apiKey
+	return c.credentials.current(c.apiKey)
 }
 
 func (c *TrainingRestClient) BaseURL() string {
@@ -176,7 +181,7 @@ func (c *TrainingRestClient) VerifyForURL(rawURL string) bool {
 func (c *TrainingRestClient) Headers(extra map[string]string) http.Header {
 	headers := make(http.Header)
 	headers.Set("Content-Type", "application/json")
-	headers.Set("X-Api-Key", c.apiKey)
+	headers.Set("X-Api-Key", c.APIKey())
 	if source := ValidatedTrainingClientSource(os.Getenv("FIREWORKS_CLIENT_SOURCE")); source != "" {
 		headers.Set("X-Fireworks-Client-Source", source)
 	}
@@ -231,7 +236,9 @@ func (c *TrainingRestClient) requestWithRetry(ctx context.Context, method, path 
 		ctx = context.Background()
 	}
 	var payload []byte
-	if body != nil {
+	if raw, ok := body.(trainingWireBytes); ok {
+		payload = raw
+	} else if body != nil {
 		data, err := json.Marshal(body)
 		if err != nil {
 			return nil, err
@@ -254,7 +261,19 @@ func (c *TrainingRestClient) requestWithRetry(ctx context.Context, method, path 
 			return nil, err
 		}
 		req.Header = c.Headers(headers)
-		return client.Do(req)
+		resp, err := c.credentials.do(client, req)
+		if err == nil && resp.StatusCode >= 400 && resp.Body != nil {
+			data, readErr := io.ReadAll(resp.Body)
+			resp.Body.Close()
+			if readErr != nil {
+				return nil, readErr
+			}
+			if refusal := trainingRefusal(resp, data); refusal != nil {
+				return nil, refusal
+			}
+			resp.Body = io.NopCloser(bytes.NewReader(data))
+		}
+		return resp, err
 	}
 	if !retry {
 		return call()

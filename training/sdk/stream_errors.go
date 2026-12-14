@@ -25,6 +25,10 @@ func (e *UpstreamStreamError) Error() string {
 }
 
 type CompletionResponseError struct {
+	// SSEBody contains a bounded prefix for explicit local diagnostics.
+	SSEBody          []byte
+	SSEBodyTruncated bool
+
 	Err                error
 	StatusCode         int
 	Headers            http.Header

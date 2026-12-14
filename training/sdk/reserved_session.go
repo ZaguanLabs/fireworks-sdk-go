@@ -91,7 +91,7 @@ func (c *FireworksClient) GetTrainingSession(ctx context.Context, name string) (
 
 // OpenReservedTrainingSession verifies exclusive ownership before starting model counters at zero.
 func (c *FireworksClient) OpenReservedTrainingSession(ctx context.Context, name, marker string) (*FiretitanServiceClient, error) {
-	if strings.TrimSpace(marker) == "" || c.APIKey() == "" {
+	if strings.TrimSpace(marker) == "" || !c.hasCredentials() {
 		return nil, fmt.Errorf("an API key and ownership marker are required")
 	}
 	row, err := c.GetTrainingSession(ctx, name)
@@ -111,7 +111,7 @@ func (c *FireworksClient) OpenReservedTrainingSession(ctx context.Context, name,
 		return nil, err
 	}
 	service.AccountIDCache = parts[1]
-	rest := NewTrainingRestClient(c.APIKey(), endpoint, WithTrainingAdditionalHeaders(c.additionalHeaders), WithTrainingHTTPClient(c.httpClient))
+	rest := NewTrainingRestClient(c.APIKey(), endpoint, c.shareCredentials(), WithTrainingAdditionalHeaders(c.additionalHeaders), WithTrainingHTTPClient(c.httpClient))
 	service.reservedRuntime = NewNativeTrainingRuntime(rest, parts[2])
 	service.startReservedHeartbeat(10 * time.Second)
 	return service, nil

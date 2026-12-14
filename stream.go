@@ -43,7 +43,7 @@ func newStream(ctx context.Context, client *Client, path string, body any, opts 
 		}
 		return nil, err
 	}
-	resp, err := client.httpClient.Do(req)
+	resp, err := client.sendRequest(req, true, true)
 	if err != nil {
 		if cancel != nil {
 			cancel()

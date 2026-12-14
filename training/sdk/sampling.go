@@ -14,6 +14,7 @@ import (
 	"net"
 	"net/http"
 	"net/url"
+	"reflect"
 	"slices"
 	"sort"
 	"strconv"
@@ -264,6 +265,7 @@ type CompletionRequestOptions struct {
 type CompletionRequester func(context.Context, []int, CompletionRequestOptions) (map[string]any, ServerMetrics, error)
 
 type DeploymentSampler struct {
+	credentials         *trainingCredentials
 	r3Mu                sync.Mutex
 	routingMatrixFormat RoutingMatrixFormat
 	r3StoreID           string
@@ -374,6 +376,10 @@ func NewDeploymentSampler(inferenceURL, model, apiKey string, opts ...Deployment
 			opt(sampler)
 		}
 	}
+	if sampler.credentials == nil {
+		sampler.credentials = &trainingCredentials{}
+	}
+	sampler.credentials.once.Do(func() { sampler.credentials.init(apiKey, sampler.InferenceURL, sampler.HTTPClient) })
 	if sampler.CompletionRequester == nil {
 		sampler.CompletionRequester = sampler.defaultCompletionRequest
 	}
@@ -688,14 +694,7 @@ func firetitanBehaviorLogprobs(completion SampledCompletion, temperature float64
 		if start <= len(values) {
 			values = values[start:]
 		}
-		allMissing := true
-		for _, value := range values {
-			if value != nil {
-				allMissing = false
-				break
-			}
-		}
-		if allMissing && temperature == 1 && topPAndTopKAreFullDistribution(extra) {
+		if missingSamplingLogprobs(values) && temperature == 1 && samplingOptionsMatchRawDistribution(extra) {
 			raw := append([]float64(nil), completion.InferenceLogprobs...)
 			if start <= len(raw) {
 				raw = raw[start:]
@@ -711,7 +710,7 @@ func firetitanBehaviorLogprobs(completion SampledCompletion, temperature float64
 		}
 		return out, false, nil
 	}
-	if temperature != 1 || !topPAndTopKAreFullDistribution(extra) {
+	if temperature != 1 || !samplingOptionsMatchRawDistribution(extra) {
 		return nil, false, fmt.Errorf("sampling response omitted logprobs.content[].sampling_logprob while the behavior distribution differs from the raw model distribution")
 	}
 	values := append([]float64(nil), completion.InferenceLogprobs...)
@@ -719,6 +718,15 @@ func firetitanBehaviorLogprobs(completion SampledCompletion, temperature float64
 		values = values[start:]
 	}
 	return values, true, nil
+}
+
+func missingSamplingLogprobs(values []*float64) bool {
+	for _, value := range values {
+		if value != nil {
+			return false
+		}
+	}
+	return true
 }
 
 func (s *DeploymentSampler) warnMissingSamplingLogprobFallback() {
@@ -731,16 +739,48 @@ func (s *DeploymentSampler) warnMissingSamplingLogprobFallback() {
 	log.Printf("Deployment response omitted logprobs.content[].sampling_logprob; falling back to raw logprob because the request uses full-distribution sampling (temperature=1, top_p=1, top_k=0)")
 }
 
-func topPAndTopKAreFullDistribution(extra map[string]any) bool {
-	topP := 1.0
-	if value, ok := extra["top_p"]; ok {
-		topP = floatFromAny(value)
+func samplingOptionsMatchRawDistribution(extra map[string]any) bool {
+	for key, expected := range map[string]float64{
+		"temperature": 1,
+		"top_p":       1, "top_k": 0, "min_p": 0, "typical_p": 1,
+		"frequency_penalty": 0, "presence_penalty": 0, "repetition_penalty": 1,
+		"cycle_multiplier": 0, "min_tokens": 0,
+	} {
+		if value, provided := extra[key]; provided {
+			data, err := json.Marshal(value)
+			if err != nil {
+				return false
+			}
+			got, err := strconv.ParseFloat(string(data), 64)
+			if err != nil || got != expected {
+				return false
+			}
+		}
 	}
-	topK := 0
-	if value, ok := extra["top_k"]; ok {
-		topK = int(floatFromAny(value))
+	for _, key := range []string{"ignore_eos", "watermark"} {
+		if value, provided := extra[key]; provided && value != false {
+			return false
+		}
 	}
-	return topP == 1 && topK == 0
+	for _, key := range []string{"dynamic_temperature", "mirostat_target", "fw_grammar", "grammar",
+		"guided_decoding", "forced_generation", "acceptance_probs_override", "cactus_delta"} {
+		if extra[key] != nil {
+			return false
+		}
+	}
+	if bias := extra["logit_bias"]; bias != nil {
+		value := reflect.ValueOf(bias)
+		if value.Kind() != reflect.Map || value.Len() != 0 {
+			return false
+		}
+	}
+	if format := extra["response_format"]; format != nil {
+		data, err := json.Marshal(format)
+		if err != nil || string(data) != `{"type":"text"}` {
+			return false
+		}
+	}
+	return true
 }
 
 func (c *FiretitanSamplingClient) ComputeLogprobs(ctx context.Context, prompt []int) ([]*float64, error) {
@@ -1004,6 +1044,19 @@ func (s *DeploymentSampler) doOneCompletionResult(ctx context.Context, promptIDs
 				s.recordAttemptMetrics(metrics)
 				serverAttempts = append(serverAttempts, sampledServerAttempt(attempt, "failed", parseErr, metrics, upstreamResponseID))
 				return SampledRequestResult{}, parseErr
+			}
+			if opt.Logprobs && opt.Temperature == 1 && samplingOptionsMatchRawDistribution(opt.Extra) {
+				for i := range completions {
+					completion := &completions[i]
+					if len(completion.InferenceLogprobs) == 0 || !missingSamplingLogprobs(completion.SamplingLogprobs) {
+						continue
+					}
+					s.warnMissingSamplingLogprobFallback()
+					completion.SamplingLogprobs = make([]*float64, len(completion.InferenceLogprobs))
+					for j, logprob := range completion.InferenceLogprobs {
+						completion.SamplingLogprobs[j] = &logprob
+					}
+				}
 			}
 			s.recordAttemptMetrics(metrics)
 			serverAttempts = append(serverAttempts, sampledServerAttempt(attempt, "succeeded", nil, metrics, upstreamResponseID))
@@ -1732,27 +1785,28 @@ func (s *DeploymentSampler) StreamCompletions(ctx context.Context, prompt []int,
 		}
 		req.Header = headers.Clone()
 		requestStarted := s.Now()
-		resp, err := s.HTTPClient.Do(req)
+		resp, err := s.credentials.do(s.HTTPClient, req)
 		if err != nil {
 			return nil, ServerMetrics{}, err
 		}
-		requestReadStarted := requestStarted
-		body, readErr := io.ReadAll(resp.Body)
-		_ = resp.Body.Close()
-		if readErr != nil {
-			metrics := ServerMetricsFromHTTPHeaders(resp.Header)
-			metrics.HTTPStatusCode = intPointer(resp.StatusCode)
-			return nil, metrics, &CompletionResponseError{Err: readErr, StatusCode: resp.StatusCode, Headers: resp.Header.Clone()}
-		}
 		lastStatus = resp.StatusCode
 		if (resp.StatusCode == http.StatusNotFound || resp.StatusCode == http.StatusTooEarly) && hotloadAttempt < SamplerHotloadMaxRetries {
+			resp.Body.Close()
 			s.Sleep(SamplerHotloadRetryInterval)
 			continue
 		}
 		if resp.StatusCode < 200 || resp.StatusCode >= 300 {
-			return nil, ServerMetricsFromHTTPHeaders(resp.Header), &CompletionHTTPStatusError{StatusCode: resp.StatusCode, Body: body, Headers: resp.Header.Clone()}
+			body, readErr := io.ReadAll(resp.Body)
+			resp.Body.Close()
+			metrics := ServerMetricsFromHTTPHeaders(resp.Header)
+			if readErr != nil {
+				return nil, metrics, &CompletionResponseError{Err: readErr, StatusCode: resp.StatusCode, Headers: resp.Header.Clone()}
+			}
+			return nil, metrics, &CompletionHTTPStatusError{StatusCode: resp.StatusCode, Body: body, Headers: resp.Header.Clone()}
 		}
-		result, metrics, err := s.assembleStreamResponse(body, resp.Header, payload)
+		evidence := &completionBodyEvidence{reader: resp.Body}
+		result, metrics, err := s.readStreamResponse(evidence, resp.Header, requestStarted, payload)
+		resp.Body.Close()
 		if err != nil {
 			metrics = ServerMetricsFromHTTPHeaders(resp.Header)
 			metrics.HTTPStatusCode = intPointer(resp.StatusCode)
@@ -1761,10 +1815,13 @@ func (s *DeploymentSampler) StreamCompletions(ctx context.Context, prompt []int,
 			if errors.As(err, &upstream) {
 				id = upstream.ResponseID
 			}
-			err = &CompletionResponseError{Err: err, StatusCode: resp.StatusCode, Headers: resp.Header.Clone(), UpstreamResponseID: id}
+			err = &CompletionResponseError{
+				Err: err, StatusCode: resp.StatusCode, Headers: resp.Header.Clone(), UpstreamResponseID: id,
+				SSEBody: evidence.prefix, SSEBodyTruncated: evidence.truncated || !evidence.complete,
+			}
 		}
 		if err == nil {
-			elapsed := s.Now().Sub(requestReadStarted).Seconds()
+			elapsed := s.Now().Sub(requestStarted).Seconds()
 			metrics.ClientLatency = &elapsed
 			if usage, ok := result["usage"].(map[string]any); ok {
 				if n, ok := intFromStrictAny(usage["completion_tokens"]); ok {
@@ -1777,12 +1834,32 @@ func (s *DeploymentSampler) StreamCompletions(ctx context.Context, prompt []int,
 	return nil, ServerMetrics{}, &CompletionHTTPStatusError{StatusCode: lastStatus}
 }
 
+const completionEvidenceLimit = 16 << 20
+
+type completionBodyEvidence struct {
+	reader    io.Reader
+	prefix    []byte
+	complete  bool
+	truncated bool
+}
+
+func (e *completionBodyEvidence) Read(p []byte) (int, error) {
+	n, err := e.reader.Read(p)
+	copied := min(n, completionEvidenceLimit-len(e.prefix))
+	e.prefix = append(e.prefix, p[:copied]...)
+	e.truncated = e.truncated || copied < n
+	e.complete = err == io.EOF
+	return n, err
+}
+
 func (s *DeploymentSampler) assembleStreamResponse(body []byte, headers http.Header, requests ...map[string]any) (map[string]any, ServerMetrics, error) {
-	events, err := NewSSEDecoder().Decode(bytes.NewReader(body))
-	if err != nil {
-		return nil, ServerMetrics{}, err
-	}
-	accumulatedText := ""
+	return s.readStreamResponse(bytes.NewReader(body), headers, s.Now(), requests...)
+}
+
+func (s *DeploymentSampler) readStreamResponse(reader io.Reader, headers http.Header, started time.Time, requests ...map[string]any) (map[string]any, ServerMetrics, error) {
+	events := newSSEEventReader(reader, NewSSEDecoder())
+	var firstToken time.Time
+	var accumulatedText strings.Builder
 	var accumulatedLogprobs []any
 	finishReason := ""
 	var usageInfo any
@@ -1794,7 +1871,14 @@ func (s *DeploymentSampler) assembleStreamResponse(body []byte, headers http.Hea
 	upstreamResponseID := ""
 	hasSeenFinishReason := false
 
-	for _, event := range events {
+	for {
+		event, err := events.next()
+		if err == io.EOF {
+			break
+		}
+		if err != nil {
+			return nil, ServerMetrics{}, err
+		}
 		if event.Event == "error" {
 			payload, _ := decodeStreamEvent(event.Data)
 			if id, ok := payload["id"].(string); ok {
@@ -1803,6 +1887,12 @@ func (s *DeploymentSampler) assembleStreamResponse(body []byte, headers http.Hea
 			return nil, ServerMetrics{}, upstreamStreamError(payload, "", upstreamResponseID)
 		}
 		if strings.TrimSpace(event.Data) == "[DONE]" {
+			if err := events.scanner.Err(); err != nil {
+				return nil, ServerMetrics{}, err
+			}
+			if _, err := io.Copy(io.Discard, reader); err != nil {
+				return nil, ServerMetrics{}, err
+			}
 			break
 		}
 		if strings.TrimSpace(event.Data) == "" {
@@ -1893,7 +1983,10 @@ func (s *DeploymentSampler) assembleStreamResponse(body []byte, headers http.Hea
 				}
 			}
 			if textDelta := stringFromAny(choice["text"]); textDelta != "" {
-				accumulatedText += textDelta
+				if firstToken.IsZero() {
+					firstToken = s.Now()
+				}
+				accumulatedText.WriteString(textDelta)
 			}
 			if lp, _ := choice["logprobs"].(map[string]any); lp != nil {
 				if content, _ := lp["content"].([]any); len(content) > 0 {
@@ -1942,7 +2035,7 @@ func (s *DeploymentSampler) assembleStreamResponse(body []byte, headers http.Hea
 		}
 	}
 	choice := map[string]any{
-		"text":          accumulatedText,
+		"text":          accumulatedText.String(),
 		"finish_reason": finishReason,
 	}
 	for key, value := range routingMetadata {
@@ -1970,6 +2063,10 @@ func (s *DeploymentSampler) assembleStreamResponse(body []byte, headers http.Hea
 		metricValues[strings.ToLower(key)] = value
 	}
 	metrics := ServerMetricsFromHeaders(metricValues)
+	if !firstToken.IsZero() {
+		ttft := firstToken.Sub(started).Seconds()
+		metrics.ClientTTFT = &ttft
+	}
 	status := http.StatusOK
 	metrics.HTTPStatusCode = &status
 	return result, metrics, nil

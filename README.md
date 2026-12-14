@@ -2,11 +2,11 @@
 
 Unofficial Go port of the official Fireworks AI Python SDK.
 
-This project targets Fireworks Python SDK `1.2.39` and keeps the Go
+This project targets Fireworks Python SDK `1.2.44` and keeps the Go
 package version aligned exactly:
 
 ```go
-fireworks.Version // "1.2.39"
+fireworks.Version // "1.2.44"
 ```
 
 Upstream references:
@@ -28,9 +28,9 @@ Current parity checks cover:
 - FireTitan training lifecycle helpers and opt-in live contract tests
 
 The latest local parity report is in
-[`docs/resource-type-parity-1.2.39.md`](docs/resource-type-parity-1.2.39.md).
+[`docs/resource-type-parity-1.2.44.md`](docs/resource-type-parity-1.2.44.md).
 The broader training parity matrix is in
-[`docs/parity-1.2.39.md`](docs/parity-1.2.39.md).
+[`docs/parity-1.2.44.md`](docs/parity-1.2.44.md).
 
 ## Install
 
@@ -56,7 +56,16 @@ client, err := fireworks.NewClient(
 )
 ```
 
-Do not hard-code API keys in source control.
+Keep API keys out of source control. For workload identity, pass a subject token provider and configure the identity provider registered for your account.
+
+```go
+client, err := fireworks.NewClient(fireworks.WithWorkloadIdentity(fireworks.WorkloadIdentity{
+    Provider: fireworks.EnvTokenProvider("OIDC_TOKEN", "jwt"),
+    IdentityProviderID: "your-provider",
+}))
+```
+
+The inference client exchanges tokens at `https://api.fireworks.ai/inference/v1/oauth/token` by default. `WithTokenExchangeURL` takes precedence over `WorkloadIdentity.TokenExchangeURL`. See the [training guide](docs/training-sdk.md#training-credentials-and-tiers) for control-plane authentication.
 
 ## Account IDs
 
@@ -321,14 +330,14 @@ The Python SDK source snapshot is intentionally ignored by git. To regenerate
 types, provide a local copy of the official Python SDK source:
 
 ```sh
-FIREWORKS_PY_TYPES_ROOT=/path/to/python-sdk-1.2.39/src/fireworks/types \
+FIREWORKS_PY_TYPES_ROOT=/path/to/python-sdk-1.2.44/src/fireworks/types \
   go generate ./types
 ```
 
 The default generator path is:
 
 ```text
-docs/fireworks-py/fireworks_ai-1.2.39/dist/fireworks_ai-1.2.39/src/fireworks/types
+docs/fireworks-py/fireworks_ai-1.2.44/dist/fireworks_ai-1.2.44/src/fireworks/types
 ```
 
 ## Development
@@ -356,8 +365,8 @@ Releases are created from git tags by
 Use Go module semver tags:
 
 ```sh
-git tag v1.2.39
-git push origin v1.2.39
+git tag v1.2.44
+git push origin v1.2.44
 ```
 
 The workflow checks that `version.go` matches the tag, runs `go test ./...`,

@@ -235,6 +235,16 @@ func (c *FiretitanSamplingClient) GetSamplerHandle() (string, error) {
 }
 
 func FiretitanSamplingClientFromHandle(handle, apiKey string, tokenizer DeploymentTokenizer) (*FiretitanSamplingClient, error) {
+	return samplingClientFromHandle(handle, FireworksAPIKey(apiKey), nil, tokenizer)
+}
+
+// FiretitanSamplingClientFromHandleWithWorkloadIdentity supplies the receiving
+// worker's credentials. The handle never carries the subject token provider.
+func FiretitanSamplingClientFromHandleWithWorkloadIdentity(handle string, id WorkloadIdentity, tokenizer DeploymentTokenizer) (*FiretitanSamplingClient, error) {
+	return samplingClientFromHandle(handle, "", &id, tokenizer)
+}
+
+func samplingClientFromHandle(handle, key string, id *WorkloadIdentity, tokenizer DeploymentTokenizer) (*FiretitanSamplingClient, error) {
 	data, err := base64.URLEncoding.DecodeString(handle)
 	if err != nil {
 		return nil, fmt.Errorf("invalid sampler handle: %w", err)
@@ -243,14 +253,16 @@ func FiretitanSamplingClientFromHandle(handle, apiKey string, tokenizer Deployme
 	if err := json.Unmarshal(data, &state); err != nil {
 		return nil, err
 	}
-	key := FireworksAPIKey(apiKey)
-	if key == "" {
+	if id == nil && key == "" {
 		return nil, fmt.Errorf("sampler handle carries no credentials; set FIREWORKS_API_KEY or provide api_key")
 	}
 	if state.InferenceURL == "" || state.Model == "" {
 		return nil, fmt.Errorf("sampler handle requires inference_url and model")
 	}
 	options := []DeploymentSamplerOption{WithDeploymentSamplerAdditionalHeaders(serverlessCallerHeaders(state.AdditionalHeaders))}
+	if id != nil {
+		options = append(options, WithDeploymentSamplerWorkloadIdentity(*id))
+	}
 	if tokenizer != nil {
 		options = append(options, WithDeploymentSamplerTokenizer(tokenizer))
 	}
@@ -267,6 +279,9 @@ func FiretitanSamplingClientFromHandle(handle, apiKey string, tokenizer Deployme
 		options = append(options, WithDeploymentSamplerConcurrencyController(NewFixedConcurrencyController(*state.FixedConcurrency)))
 	}
 	sampler := NewDeploymentSampler(state.InferenceURL, state.Model, key, options...)
+	if sampler.credentials.err != nil {
+		return nil, sampler.credentials.err
+	}
 	if state.R3StoreID != nil {
 		sampler.NegotiateRoutingMatrixFormat(RoutingParquetV1, *state.R3StoreID)
 	}

@@ -67,6 +67,7 @@ type LoadAdapterOptions struct {
 }
 
 type TrainerJobConfig struct {
+	Optimizer                 OptimizerFamily
 	ProjectionHeadDim         *int
 	BaseModel                 string
 	LoraRank                  int
@@ -115,6 +116,9 @@ func ensureRequestedJobID(config *TrainerJobConfig) string {
 
 func (c TrainerJobConfig) Validate() error {
 	var errors []string
+	if err := validateOptimizer(c.Optimizer, c.ForwardOnly, c.LoraRank, c.ProjectionHeadDim); err != nil {
+		errors = append(errors, err.Error())
+	}
 	if c.ProjectionHeadDim != nil && *c.ProjectionHeadDim < 0 {
 		errors = append(errors, "projection_head_dim must be non-negative")
 	}
@@ -518,7 +522,7 @@ func (m *TrainerJobManager) CheckHealthz(ctx context.Context, baseURL string) bo
 		return false
 	}
 	req.Header = m.Headers(map[string]string{"Authorization": "Bearer " + m.APIKey()})
-	resp, err := m.httpClient.Do(req)
+	resp, err := m.credentials.do(m.httpClient, req)
 	if err != nil {
 		return false
 	}
@@ -561,7 +565,7 @@ func (m *TrainerJobManager) LoadAdapter(ctx context.Context, opts LoadAdapterOpt
 		defer cancel()
 		req = req.WithContext(ctx)
 	}
-	resp, err := m.httpClient.Do(req)
+	resp, err := m.credentials.do(m.httpClient, req)
 	if err != nil {
 		return LoadAdapterResponse{}, err
 	}
@@ -742,6 +746,9 @@ func BuildTrainerCreatePayload(config TrainerJobConfig) map[string]any {
 	}
 	if config.ProjectionHeadDim != nil && *config.ProjectionHeadDim > 0 {
 		trainingConfig["projectionHeadDim"] = *config.ProjectionHeadDim
+	}
+	if config.Optimizer != "" {
+		trainingConfig["optimizer"] = string(config.Optimizer)
 	}
 	payload := map[string]any{
 		"serviceMode":    true,

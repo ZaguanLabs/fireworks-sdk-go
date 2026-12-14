@@ -74,7 +74,7 @@ func (c *FiretitanServiceClient) LogTrainingMetrics(ctx context.Context, record 
 	if len(metrics) == 0 {
 		return nil
 	}
-	if c.Fireworks == nil || c.Fireworks.APIKey() == "" {
+	if c.Fireworks == nil || !c.Fireworks.hasCredentials() {
 		return fmt.Errorf("an API key is required to report training metrics")
 	}
 	job, err := c.TrainerJobID()

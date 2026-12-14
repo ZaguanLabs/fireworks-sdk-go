@@ -294,8 +294,10 @@ type EventObserver interface {
 }
 
 type TrajectoryDriftPolicy struct {
-	MaxMaskedTokens int    `json:"max_masked_tokens"`
-	OnOtherMismatch string `json:"on_other_mismatch"`
+	MaxMaskedTokens    int    `json:"max_masked_tokens"`
+	OnOtherMismatch    string `json:"on_other_mismatch"`
+	OnTokenDrift       string `json:"on_token_drift,omitempty"`
+	OnLengthTruncation string `json:"on_length_truncation,omitempty"`
 }
 
 func DefaultTrajectoryDriftPolicy() TrajectoryDriftPolicy {
@@ -305,6 +307,16 @@ func DefaultTrajectoryDriftPolicy() TrajectoryDriftPolicy {
 func (p TrajectoryDriftPolicy) Validate() error {
 	if p.MaxMaskedTokens < 0 || (p.OnOtherMismatch != "new_segment" && p.OnOtherMismatch != "reject") {
 		return errors.New("invalid trajectory drift policy")
+	}
+	switch p.OnTokenDrift {
+	case "", "new_segment", "exact_join":
+	default:
+		return errors.New("invalid token drift disposition")
+	}
+	switch p.OnLengthTruncation {
+	case "", "new_segment", "continue":
+	default:
+		return errors.New("invalid length truncation disposition")
 	}
 	return nil
 }

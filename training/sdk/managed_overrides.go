@@ -47,5 +47,12 @@ func ManagedTrainingClientKey(config FiretitanProvisioningConfig) TrainingClient
 	if config.LoraRank > 0 && config.LoraInitMethod != "" {
 		key.LoraInitMethod = config.LoraInitMethod
 	}
+	// Keep zero values as the implicit paid/AdamW defaults.
+	if config.TrainingTier == TrainingTierFree {
+		key.TrainingTier = TrainingTierFree
+	}
+	if config.Optimizer == OptimizerDiMuon {
+		key.Optimizer = OptimizerDiMuon
+	}
 	return key
 }

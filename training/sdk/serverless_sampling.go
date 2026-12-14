@@ -40,7 +40,7 @@ func serverlessCallerHeaders(carried map[string]string) map[string]string {
 	return headers
 }
 func (c *FiretitanServiceClient) bindStandaloneSamplerRoute(ctx context.Context, body map[string]any) error {
-	rest := NewTrainingRestClient(c.Fireworks.APIKey(), c.ManagedBaseURL, WithTrainingAdditionalHeaders(serverlessCallerHeaders(c.AdditionalHeaders)))
+	rest := NewTrainingRestClient(c.Fireworks.APIKey(), c.ManagedBaseURL, c.Fireworks.shareCredentials(), WithTrainingAdditionalHeaders(serverlessCallerHeaders(c.AdditionalHeaders)))
 	response, err := rest.Post(ctx, "/api/v1/create_sampling_route", body, nil)
 	if err != nil {
 		return err
@@ -117,5 +117,5 @@ func (c *FiretitanServiceClient) FetchServerCapabilities(ctx context.Context) (S
 	if endpoint == "" {
 		return ServerCapabilitiesResponse{}, fmt.Errorf("server capabilities require a provisioned dedicated trainer")
 	}
-	return NewNativeTrainingRuntime(NewTrainingRestClient(c.Fireworks.APIKey(), endpoint), "").GetServerCapabilities(ctx)
+	return NewNativeTrainingRuntime(NewTrainingRestClient(c.Fireworks.APIKey(), endpoint, c.Fireworks.shareCredentials()), "").GetServerCapabilities(ctx)
 }

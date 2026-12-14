@@ -216,6 +216,14 @@ func Test1230NativeTrainingRuntime(t *testing.T) {
 	operations := []string{}
 	polls := 0
 	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		// This fixture represents a JSON-only trainer.
+		if r.URL.Path == "/api/v2/create_session" {
+			if r.Header.Get(acceptTraining) != "v2" || !isProtobuf(r.Header) {
+				t.Error("invalid v2 probe")
+			}
+			http.NotFound(w, r)
+			return
+		}
 		var body map[string]any
 		if r.Method == "POST" {
 			if err := json.NewDecoder(r.Body).Decode(&body); err != nil {

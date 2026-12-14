@@ -12,6 +12,8 @@ import (
 	"io"
 	"net"
 	"net/http"
+	"os"
+	"path/filepath"
 	"slices"
 	"strconv"
 	"strings"
@@ -36,7 +38,9 @@ type SidecarOptions struct {
 	IncrementalPromptRouting bool
 	MaxContextTokens         int
 	MaxOutputTokens          int
+	MaxPolicyCalls           int
 	CallClassifier           CallClassifier
+	OnChatOutcome            func(errorCode string)
 	SamplingDefaults         map[string]any
 	BackendHeaders           map[string]string
 	Observer                 EventObserver
@@ -54,19 +58,23 @@ type Sidecar struct {
 	renderer           Renderer
 	options            SidecarOptions
 
-	mu           sync.RWMutex
-	server       *http.Server
-	listener     net.Listener
-	baseURL      string
-	trajectories map[string]*trajectory
+	mu              sync.RWMutex
+	server          *http.Server
+	listener        net.Listener
+	socket          *privateSidecarSocket
+	unixChatOutcome func(trajectoryID, errorCode string)
+	baseURL         string
+	trajectories    map[string]*trajectory
 }
 
 type TITOSidecar = Sidecar
 type TITOSidecarOptions = SidecarOptions
 
 type trajectory struct {
-	admission    *trajectoryAdmission
-	discardError *Error
+	promptPrefixKey    uint64
+	policySamplerCalls int
+	admission          *trajectoryAdmission
+	discardError       *Error
 
 	policyMu           sync.Mutex
 	mu                 sync.Mutex
@@ -109,6 +117,9 @@ func NewSidecar(sampler ExactTokenSampler, renderer Renderer, options SidecarOpt
 		return nil, fmt.Errorf("bind_address must be a specific unicast IPv4 or IPv6 address")
 	}
 	options.BindAddress = address.String()
+	if options.MaxPolicyCalls < 0 {
+		return nil, errors.New("max_policy_calls cannot be negative")
+	}
 	if options.MaxContextTokens < 2 || options.MaxOutputTokens < 1 {
 		return nil, errors.New("invalid context/output token limits")
 	}
@@ -124,7 +135,10 @@ func NewSidecar(sampler ExactTokenSampler, renderer Renderer, options SidecarOpt
 		}
 	}
 	if options.DefaultDriftPolicy.OnOtherMismatch == "" {
-		options.DefaultDriftPolicy = DefaultTrajectoryDriftPolicy()
+		options.DefaultDriftPolicy.OnOtherMismatch = "new_segment"
+		if options.DefaultDriftPolicy.MaxMaskedTokens == 0 {
+			options.DefaultDriftPolicy.MaxMaskedTokens = DefaultTrajectoryDriftPolicy().MaxMaskedTokens
+		}
 	}
 	if err := options.DefaultDriftPolicy.Validate(); err != nil {
 		return nil, err
@@ -191,10 +205,12 @@ func NewSidecarFromDeploymentSampler(sampler *sdk.DeploymentSampler, renderer Re
 func (s *Sidecar) Port() int {
 	s.mu.RLock()
 	defer s.mu.RUnlock()
-	if s.listener == nil {
-		return 0
+	if s.listener != nil {
+		if addr, ok := s.listener.Addr().(*net.TCPAddr); ok {
+			return addr.Port
+		}
 	}
-	return s.listener.Addr().(*net.TCPAddr).Port
+	return 0
 }
 
 func (s *Sidecar) Start(port ...int) error {
@@ -211,19 +227,91 @@ func (s *Sidecar) Start(port ...int) error {
 	if err != nil {
 		return err
 	}
+	s.serve(listener, "http://"+listener.Addr().String())
+	return nil
+}
+
+// StartUnix serves the sidecar over a private Unix socket. The advertised
+// endpoint uses a caller-managed loopback forwarder on forwardedPort.
+func (s *Sidecar) StartUnix(path string, forwardedPort int, onChatOutcome ...func(trajectoryID, errorCode string)) error {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if s.server != nil {
+		return errors.New("TITO sidecar is already running")
+	}
+	if len(onChatOutcome) > 1 {
+		return errors.New("only one Unix chat outcome callback may be supplied")
+	}
+	if !filepath.IsAbs(path) || forwardedPort < 1 || forwardedPort > 65535 {
+		return errors.New("an absolute socket path and valid forwarded port are required")
+	}
+	parent, err := os.Lstat(filepath.Dir(path))
+	if err != nil {
+		return err
+	}
+	if !parent.IsDir() || parent.Mode().Perm() != 0700 {
+		return errors.New("TITO Unix socket directory must have mode 0700")
+	}
+
+	listener, err := net.ListenUnix("unix", &net.UnixAddr{Name: path, Net: "unix"})
+	if err != nil {
+		return err
+	}
+	identity, err := os.Lstat(path)
+	if err != nil {
+		listener.Close()
+		return err
+	}
+	socket := &privateSidecarSocket{path: path, identity: identity}
+	listener.SetUnlinkOnClose(false)
+	if err := os.Chmod(path, 0600); err != nil {
+		listener.Close()
+		return errors.Join(err, socket.unlink())
+	}
+	s.socket = socket
+	if len(onChatOutcome) == 1 {
+		s.unixChatOutcome = onChatOutcome[0]
+	}
+	s.serve(listener, "http://127.0.0.1:"+strconv.Itoa(forwardedPort))
+	return nil
+}
+
+type privateSidecarSocket struct {
+	path     string
+	identity os.FileInfo
+}
+
+func (s *privateSidecarSocket) unlink() error {
+	current, err := os.Lstat(s.path)
+	if os.IsNotExist(err) {
+		return nil
+	}
+	if err != nil {
+		return err
+	}
+	if current.Mode()&os.ModeSocket != 0 && os.SameFile(s.identity, current) {
+		return os.Remove(s.path)
+	}
+	return nil
+}
+
+func (s *Sidecar) serve(listener net.Listener, baseURL string) {
 	s.listener = listener
-	s.baseURL = "http://" + listener.Addr().String()
+	s.baseURL = baseURL
 	s.server = &http.Server{Handler: s, ReadHeaderTimeout: 10 * time.Second, IdleTimeout: s.options.Keepalive, MaxHeaderBytes: 1 << 20}
 	server := s.server
 	go func() { _ = server.Serve(listener) }()
-	return nil
 }
 
 func (s *Sidecar) Close(ctx context.Context) error {
 	s.mu.Lock()
 	server := s.server
+	listener := s.listener
+	socket := s.socket
 	s.server = nil
 	s.listener = nil
+	s.socket = nil
+	s.unixChatOutcome = nil
 	s.baseURL = ""
 	ids := make([]string, 0, len(s.trajectories))
 	for id := range s.trajectories {
@@ -240,6 +328,13 @@ func (s *Sidecar) Close(ctx context.Context) error {
 	}
 	if server != nil {
 		shutdownErr = errors.Join(shutdownErr, server.Shutdown(ctx))
+		// If Close raced with the Serve goroutine, Shutdown may not know the listener.
+		if err := listener.Close(); err != nil && !errors.Is(err, net.ErrClosed) {
+			shutdownErr = errors.Join(shutdownErr, err)
+		}
+	}
+	if socket != nil {
+		shutdownErr = errors.Join(shutdownErr, socket.unlink())
 	}
 	return shutdownErr
 }
@@ -267,7 +362,7 @@ func (s *Sidecar) CreateTrajectory(trajectoryID, servingAffinityKey string, meta
 		return TrajectoryEndpoint{}, err
 	}
 	credential := "tito_" + randomHex(32)
-	t := &trajectory{admission: newTrajectoryAdmission(), id: trajectoryID, credential: credential, affinityHash: fmt.Sprintf("%x", sha256.Sum256([]byte(servingAffinityKey))), servingAffinityKey: servingAffinityKey, metadata: cloneAnyMap(metadata), status: TrajectoryStatusActive, metrics: MetricSummary{Counters: make(map[string]int), Distributions: make(map[string]Distribution)}, startedAt: nowSeconds(), driftPolicy: drift, idempotency: make(map[string]idempotencyEntry)}
+	t := &trajectory{promptPrefixKey: promptPrefixKeys.Add(1), admission: newTrajectoryAdmission(), id: trajectoryID, credential: credential, affinityHash: fmt.Sprintf("%x", sha256.Sum256([]byte(servingAffinityKey))), servingAffinityKey: servingAffinityKey, metadata: cloneAnyMap(metadata), status: TrajectoryStatusActive, metrics: MetricSummary{Counters: make(map[string]int), Distributions: make(map[string]Distribution)}, startedAt: nowSeconds(), driftPolicy: drift, idempotency: make(map[string]idempotencyEntry)}
 	delete(t.metadata, "tito_failure")
 	delete(t.metadata, "tito_malformed_tool_call_id")
 	t.checkpoints = make(map[int][]turnLocation)
@@ -310,6 +405,7 @@ func (s *Sidecar) terminate(id string, status TrajectoryStatus, reason string) (
 		return TrajectoryArtifact{}, err
 	}
 	t.admission.pending.Wait()
+	promptPrefixes.put(t.promptPrefixKey, nil)
 	t.mu.Lock()
 	defer t.mu.Unlock()
 	if t.discardError != nil {
@@ -352,13 +448,28 @@ func (s *Sidecar) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		http.NotFound(w, r)
 		return
 	}
+	chat := len(parts) == 5 && parts[3] == "chat" && parts[4] == "completions" && r.Method == http.MethodPost
+	if chat && s.options.OnChatOutcome != nil {
+		defer func() { s.options.OnChatOutcome(w.Header().Get("X-Fireworks-Error-Code")) }()
+	}
 	t, err := s.authenticate(parts[1], r.Header.Get("Authorization"))
 	if err != nil {
 		writeTITOError(w, err)
 		return
 	}
-	if len(parts) == 5 && parts[3] == "chat" && parts[4] == "completions" && r.Method == http.MethodPost {
+	if chat {
+		s.mu.RLock()
+		onUnixOutcome := s.unixChatOutcome
+		s.mu.RUnlock()
 		s.handleChat(w, r, t)
+		if onUnixOutcome != nil {
+			t.admission.mu.Lock()
+			active := t.admission.intent == nil
+			t.admission.mu.Unlock()
+			if active {
+				onUnixOutcome(t.id, w.Header().Get("X-Fireworks-Error-Code"))
+			}
+		}
 		return
 	}
 	if len(parts) == 4 && parts[3] == "models" && r.Method == http.MethodGet {
@@ -622,7 +733,7 @@ func (s *Sidecar) complete(ctx context.Context, t *trajectory, request ChatReque
 						}
 					}
 				} else {
-					retryPrompt, renderErr = s.renderer.RenderConversationTokens(request)
+					retryPrompt, renderErr = s.renderFullPrompt(t, request, contract)
 				}
 			}
 			promptMatches := renderErr == nil && hashTokens(retryPrompt) == prior.PromptHash
@@ -649,6 +760,11 @@ func (s *Sidecar) complete(ctx context.Context, t *trajectory, request ChatReque
 			return result, nil
 		}
 	}
+	if kind == CallKindPolicy && s.options.MaxPolicyCalls > 0 && t.policySamplerCalls >= s.options.MaxPolicyCalls {
+		call.Outcome, call.EndedAt, call.ErrorCode = CallOutcomeRejected, nowSeconds(), "tito_policy_call_limit"
+		t.recordCall(call)
+		return CallResult{}, &Error{Code: call.ErrorCode, Status: 400, Message: "trajectory policy call limit reached"}
+	}
 	var parent *turnLocation
 	reason := "initial"
 	if kind == CallKindPolicy {
@@ -672,6 +788,12 @@ func (s *Sidecar) complete(ctx context.Context, t *trajectory, request ChatReque
 		t.metrics.Counters["lineage/reject"]++
 		return &Error{Code: call.ErrorCode, Status: 409, Message: "no unique trajectory continuation: " + reason}
 	}
+	lengthContinuation := reason == "length_truncation" && t.driftPolicy.OnLengthTruncation == "continue" &&
+		parent.segment == t.latestSegment && parent.turn == len(t.segments[parent.segment].Turns)-1 &&
+		t.segments[parent.segment].RenderContractID == contract
+	if lengthContinuation {
+		reason = ""
+	}
 	if reason != "" && reason != "initial" {
 		t.metrics.Counters["lineage/boundary_reason_"+reason]++
 		if reason != "length_truncation" && t.driftPolicy.OnOtherMismatch == "reject" {
@@ -681,14 +803,20 @@ func (s *Sidecar) complete(ctx context.Context, t *trajectory, request ChatReque
 			fallbackReason = reason
 		}
 	}
-	if promptMode == PromptModeIncremental && reason == "" {
+	if (promptMode == PromptModeIncremental || lengthContinuation && previous.Assistant.OutputKind == "length_truncated_tool_call") && reason == "" {
+		renderer, canJoin := s.renderer.(IncrementalRenderer)
 		stored := acceptedMessages(previous)
 		var err error
-		incremental, err = s.renderer.(IncrementalRenderer).PrepareIncrementalPrompt(request, stored, request.Messages[len(stored):], slices.Clone(checkpoint))
-		if err != nil {
-			return CallResult{}, err
+		if canJoin {
+			incremental, err = renderer.PrepareIncrementalPrompt(request, stored, request.Messages[len(stored):], slices.Clone(checkpoint))
+			if err != nil {
+				return CallResult{}, err
+			}
 		}
-		if incremental == nil {
+		if lengthContinuation && (incremental == nil || incremental.CheckpointTrimTokens != 0) {
+			incremental = nil
+			reason, fallbackReason = "length_truncation", "length_truncation"
+		} else if incremental == nil {
 			reason, fallbackReason = "incremental_unsupported", "unsupported_incremental_join"
 			t.metrics.Counters["lineage/boundary_reason_"+reason]++
 			if t.driftPolicy.OnOtherMismatch == "reject" {
@@ -700,11 +828,16 @@ func (s *Sidecar) complete(ctx context.Context, t *trajectory, request ChatReque
 	}
 	var prompt []int
 	if incremental != nil {
+		promptMode = PromptModeIncremental
 		prompt = slices.Clone(incremental.PromptIDs)
 	} else {
 		promptMode = PromptModeFullHistory
 		var err error
-		prompt, err = s.renderer.RenderConversationTokens(request)
+		if kind == CallKindPolicy {
+			prompt, err = s.renderFullPrompt(t, request, contract)
+		} else {
+			prompt, err = s.renderer.RenderConversationTokens(request)
+		}
 		if err != nil {
 			return CallResult{}, err
 		}
@@ -724,7 +857,18 @@ func (s *Sidecar) complete(ctx context.Context, t *trajectory, request ChatReque
 			t.metrics.Counters["lineage/prefix_mismatch"]++
 			start := len(previous.ExactPromptIDs)
 			masked := len(prompt) - start
-			if prefix >= start && masked < t.driftPolicy.MaxMaskedTokens {
+			joined, err := joinExactCheckpoint(s.renderer, t.driftPolicy, request, previous, checkpoint)
+			if err != nil {
+				return CallResult{}, err
+			}
+			if joined != nil {
+				incremental, prompt = joined, slices.Clone(joined.PromptIDs)
+				promptMode, prefix = PromptModeIncremental, len(checkpoint)
+				call.PreparedPromptHash = hashTokens(prompt)
+				t.metrics.Counters["lineage/drift_exact_join"]++
+			} else if lengthContinuation {
+				reason = "length_truncation"
+			} else if prefix >= start && masked < t.driftPolicy.MaxMaskedTokens {
 				disposition, realigned, realignFrom = PromptDispositionRealign, masked, &start
 			} else {
 				reason = "token_drift"
@@ -785,6 +929,13 @@ func (s *Sidecar) complete(ctx context.Context, t *trajectory, request ChatReque
 		reason = "sampling_evidence_change"
 		t.metrics.Counters["lineage/boundary_reason_"+reason]++
 	}
+	if lengthContinuation && reason == "" {
+		if len(prompt) <= len(checkpoint) {
+			reason = "length_truncation"
+		} else {
+			t.metrics.Counters["lineage/length_truncation_continued"]++
+		}
+	}
 	if reason != "" {
 		disposition, realigned, realignFrom = PromptDispositionNewSegment, 0, nil
 	}
@@ -812,6 +963,9 @@ func (s *Sidecar) complete(ctx context.Context, t *trajectory, request ChatReque
 	// A policy call owns the lineage cursor while sampling. Auxiliary calls
 	// share affinity and diagnostics but may sample concurrently.
 	options := sdk.SampleOptions{MaxTokens: effective, MaxSeqLen: s.options.MaxContextTokens, Temperature: temperature, Logprobs: true, IncludeRoutingMatrix: includeRouting, Stop: stop, Extra: extra, PromptCacheKey: t.servingAffinityKey, AdditionalHeaders: cloneStringMap(s.options.BackendHeaders), SamplingContext: map[string]any{"trajectory_id": t.id, "call_id": callID}}
+	if kind == CallKindPolicy {
+		t.policySamplerCalls++
+	}
 	result, sampleErr := func() (sdk.SampledRequestResult, error) {
 		t.mu.Unlock()
 		defer t.mu.Lock()
@@ -992,6 +1146,9 @@ func (s *Sidecar) complete(ctx context.Context, t *trajectory, request ChatReque
 		segmentIndex = parent.segment
 	}
 	segment := &t.segments[segmentIndex]
+	if lengthContinuation && reason == "" {
+		segment.ClosedReason = ""
+	}
 	segment.Turns = append(segment.Turns, turn)
 	if malformed != nil {
 		segment.ClosedReason = "malformed_tool_call"
@@ -1023,6 +1180,25 @@ func (s *Sidecar) complete(ctx context.Context, t *trajectory, request ChatReque
 		t.idempotency[idempotencyKey] = idempotencyEntry{Incremental: incremental != nil, Parent: parentLoc, Fingerprint: fingerprint, PromptHash: call.PreparedPromptHash, Result: CallResult{Response: deepCloneMap(response), Call: call, TurnID: turnID}}
 	}
 	return output, nil
+}
+
+func joinExactCheckpoint(renderer Renderer, policy TrajectoryDriftPolicy, request ChatRequest, parent *Turn, checkpoint []int) (*IncrementalPrompt, error) {
+	joiner, ok := renderer.(IncrementalRenderer)
+	if policy.OnTokenDrift != "exact_join" || !ok {
+		return nil, nil
+	}
+	stored := acceptedMessages(parent)
+	joined, err := joiner.PrepareIncrementalPrompt(request, stored, request.Messages[len(stored):], slices.Clone(checkpoint))
+	if err != nil || joined == nil {
+		return nil, err
+	}
+	if err := joined.Validate(); err != nil {
+		return nil, err
+	}
+	if joined.CheckpointTrimTokens != 0 || len(joined.PromptIDs) <= len(checkpoint) || !slices.Equal(joined.PromptIDs[:len(checkpoint)], checkpoint) {
+		return nil, nil
+	}
+	return joined, nil
 }
 
 func openAIResponse(turn Turn, text, model string) map[string]any {
@@ -1204,6 +1380,7 @@ func asTITOError(err error) *Error {
 }
 func writeTITOError(w http.ResponseWriter, err *Error) {
 	w.Header().Set("X-Should-Retry", strconv.FormatBool(err.ShouldRetry))
+	w.Header().Set("X-Fireworks-Error-Code", err.Code)
 	writeJSON(w, err.Status, err.OpenAIBody())
 }
 func writeJSON(w http.ResponseWriter, status int, value any) error {

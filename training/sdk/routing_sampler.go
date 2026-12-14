@@ -42,6 +42,7 @@ func (s *DeploymentSampler) CopyForR3Binding(format RoutingMatrixFormat, store s
 	if s.CompletionRequester != nil && reflect.ValueOf(s.CompletionRequester).Pointer() != reflect.ValueOf(s.defaultCompletionRequest).Pointer() {
 		clone.CompletionRequester = s.CompletionRequester
 	}
+	clone.credentials = s.credentials
 	clone.Tokenizer = s.Tokenizer
 	clone.ConcurrencyController = s.ConcurrencyController
 	clone.backendManagedConcurrency = s.backendManagedConcurrency

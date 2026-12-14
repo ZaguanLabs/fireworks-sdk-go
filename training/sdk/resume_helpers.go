@@ -6,13 +6,14 @@ import (
 )
 
 type WeightsInfo struct {
-	ProjectionHeadDim *int
-	BaseModel         string
-	IsLora            bool
-	LoraRank          *int
-	TrainUnembed      *bool
-	TrainMLP          *bool
-	TrainAttn         *bool
+	Optimizer         OptimizerFamily
+	ProjectionHeadDim *int   `json:"projection_head_dim,omitempty"`
+	BaseModel         string `json:"base_model,omitempty"`
+	IsLora            bool   `json:"is_lora,omitempty"`
+	LoraRank          *int   `json:"lora_rank,omitempty"`
+	TrainUnembed      *bool  `json:"train_unembed,omitempty"`
+	TrainMLP          *bool  `json:"train_mlp,omitempty"`
+	TrainAttn         *bool  `json:"train_attn,omitempty"`
 }
 
 type TrainingClientResumePlan struct {

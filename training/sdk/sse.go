@@ -2,6 +2,7 @@ package sdk
 
 import (
 	"bufio"
+	"bytes"
 	"io"
 	"strings"
 )
@@ -32,20 +33,60 @@ func NewSSEDecoder() *SSEDecoder {
 }
 
 func (d *SSEDecoder) Decode(reader io.Reader) ([]SSEEvent, error) {
+	var events []SSEEvent
+	stream := newSSEEventReader(reader, d)
+	for {
+		event, err := stream.next()
+		if err == io.EOF {
+			return events, nil
+		}
+		if err != nil {
+			return nil, err
+		}
+		events = append(events, event)
+	}
+}
+
+type sseEventReader struct {
+	scanner *bufio.Scanner
+	decoder *SSEDecoder
+}
+
+func newSSEEventReader(reader io.Reader, decoder *SSEDecoder) sseEventReader {
 	scanner := bufio.NewScanner(reader)
 	scanner.Buffer(make([]byte, 0, 64*1024), 1024*1024)
+	scanner.Split(scanSSELine)
+	return sseEventReader{scanner: scanner, decoder: decoder}
+}
 
-	var events []SSEEvent
-	for scanner.Scan() {
-		event, ok := d.DecodeLine(scanner.Text())
-		if ok {
-			events = append(events, event)
+func (r sseEventReader) next() (SSEEvent, error) {
+	for r.scanner.Scan() {
+		if event, ok := r.decoder.DecodeLine(r.scanner.Text()); ok {
+			return event, nil
 		}
 	}
-	if err := scanner.Err(); err != nil {
-		return nil, err
+	if err := r.scanner.Err(); err != nil {
+		return SSEEvent{}, err
 	}
-	return events, nil
+	return SSEEvent{}, io.EOF
+}
+
+func scanSSELine(data []byte, atEOF bool) (int, []byte, error) {
+	i := bytes.IndexAny(data, "\r\n")
+	if i < 0 {
+		return bufio.ScanLines(data, atEOF)
+	}
+	if data[i] == '\n' {
+		return i + 1, data[:i], nil
+	}
+	if i+1 == len(data) && !atEOF {
+		return 0, nil, nil
+	}
+	end := i + 1
+	if end < len(data) && data[end] == '\n' {
+		end++
+	}
+	return end, data[:i], nil
 }
 
 func (d *SSEDecoder) DecodeLine(line string) (SSEEvent, bool) {

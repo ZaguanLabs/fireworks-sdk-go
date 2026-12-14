@@ -158,13 +158,13 @@ func (c *FiretitanServiceClient) ProvisionManagedHandle(ctx context.Context, opt
 		opt.ProfileResolver = c.Fireworks
 	}
 	if opt.Trainer == nil {
-		opt.Trainer = NewTrainerJobManager(c.Fireworks.APIKey(), c.Fireworks.BaseURL())
+		opt.Trainer = NewTrainerJobManager(c.Fireworks.APIKey(), c.Fireworks.BaseURL(), c.Fireworks.shareCredentials())
 	}
 	if opt.DeploymentManager != nil && opt.Deployment == nil {
 		opt.Deployment = opt.DeploymentManager
 	}
 	if opt.Deployment == nil {
-		opt.DeploymentManager = NewDeploymentManager(c.Fireworks.APIKey(), c.Fireworks.BaseURL())
+		opt.DeploymentManager = NewDeploymentManager(c.Fireworks.APIKey(), c.Fireworks.BaseURL(), c.Fireworks.deploymentCredentials())
 		opt.Deployment = opt.DeploymentManager
 	}
 	if opt.Now == nil {
@@ -417,6 +417,7 @@ func BuildManagedTrainerJobConfig(config FiretitanProvisioningConfig, maxContext
 	}
 	autoSelectTrainingShape := trainingShapeRef == ""
 	return TrainerJobConfig{
+		Optimizer:        config.Optimizer,
 		BaseModel:        config.BaseModel,
 		LoraRank:         TrainerLoraCapacity(config),
 		MaxContextLength: cloneIntPointer(maxContextLength),
@@ -451,6 +452,17 @@ func provisionManagedTrainer(ctx context.Context, trainer ManagedTrainerControll
 	opts.ReconnectOptions.PollOptions = managedTrainerPollOptions(config, opts.ReconnectOptions.PollOptions)
 	if explicitTrainerJobID {
 		if opts.ReconnectExistingJob {
+			if getter, ok := trainer.(ManagedTrainerTryGetter); ok && !config.ForwardOnly {
+				job, found, err := getter.TryGetJob(ctx, config.TrainerJobID)
+				if err != nil {
+					return startedManagedTrainer{}, err
+				}
+				if found {
+					if err := validateTrainerOptimizer(job, config.Optimizer); err != nil {
+						return startedManagedTrainer{}, err
+					}
+				}
+			}
 			accountID, err := trainer.AccountID(ctx)
 			if err != nil {
 				return startedManagedTrainer{}, err
@@ -479,6 +491,11 @@ func provisionManagedTrainer(ctx context.Context, trainer ManagedTrainerControll
 				}
 				endpoint, err := waitForStartedTrainer(ctx, trainer, created, config, opts)
 				return startedManagedTrainer{Endpoint: endpoint, Created: true}, err
+			}
+			if !config.ForwardOnly {
+				if err := validateTrainerOptimizer(job, config.Optimizer); err != nil {
+					return startedManagedTrainer{}, err
+				}
 			}
 			if resumableTrainerStates[stringFromAny(job["state"])] {
 				if opts.onTrainerStarted != nil {

@@ -182,6 +182,9 @@ func (c FiretitanProvisioningConfig) CreateModelRequestBody(sessionID string, mo
 		}
 	}
 	body["lora_config"] = lora
+	if c.Optimizer != "" {
+		body["optimizer_config"] = map[string]any{"type": string(c.Optimizer)}
+	}
 	if c.Seed != nil {
 		lora["seed"] = *c.Seed
 	}

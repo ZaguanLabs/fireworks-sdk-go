@@ -7,7 +7,9 @@ import subprocess
 from pathlib import Path
 
 REPO = Path(__file__).resolve().parent.parent
-SOURCE = REPO / 'docs/fireworks-py/fireworks_ai-1.2.39/dist/fireworks_ai-1.2.39/src/fireworks/training/sdk/types'
+VERSION = '1.2.44'
+ROOT = f'fireworks_ai-{VERSION}'
+SOURCE = REPO / f'docs/fireworks-py/{ROOT}/dist/{ROOT}/src/fireworks/training/sdk/types'
 OUTPUT = REPO / 'training/types/generated.go'
 classes, aliases, enums = {}, {}, {}
 paths = sorted(SOURCE.glob('*.py')) + sorted((SOURCE / '_pydantic_types').glob('*.py'))
@@ -80,7 +82,7 @@ def fields(node, seen=None):
             result[statement.target.id] = statement
     return result
 
-out = ['// Code generated from Fireworks Python SDK 1.2.39 training types. DO NOT EDIT.', 'package types', 'import "encoding/json"']
+out = [f'// Code generated from Fireworks Python SDK {VERSION} training types. DO NOT EDIT.', 'package types', 'import "encoding/json"']
 for name, node in sorted(aliases.items()):
     if name not in classes and name not in enums:
         out.append(f'type {name} = {go_type(node)}')
@@ -94,6 +96,10 @@ for name, node in sorted(classes.items()):
     defaults = []
     for wire, statement in fields(node).items():
         kind = go_type(statement.annotation)
+        if name == 'OptimStepRequest' and wire == 'adam_params':
+            kind = 'AdamParams'
+        if wire == 'optimizer_config':
+            kind = 'OptimizerConfig'
         value = statement.value
         if isinstance(value, ast.Call):
             value = next((k.value for k in value.keywords if k.arg == 'default'), None)
@@ -103,6 +109,10 @@ for name, node in sorted(classes.items()):
             kind = '*' + kind
         field = field_name(wire)
         tag = wire.rstrip('_') + (',omitempty' if statement.value is not None else '')
+        if name == 'DimuonParams' and wire == 'learning_rate':
+            tag = wire
+        if name == 'DimuonParams' and wire == 'emit_grad_norm_metrics':
+            defaults.append('if v.EmitGradNormMetrics == nil { v.EmitGradNormMetrics = false }')
         out.append(f'{field} {kind} `json:"{tag}"`')
         if has_default and kind.startswith('*'):
             literal = json.dumps(default)
@@ -110,11 +120,28 @@ for name, node in sorted(classes.items()):
                 literal = 'float64(' + literal + ')'
             defaults.append(f'if v.{field}==nil {{value:={literal};v.{field}=&value}}')
     out.append('}')
-    if defaults:
+    if name == 'OptimStepRequest':
+        out.append('''func (v OptimStepRequest) MarshalJSON() ([]byte, error) {
+            type wire OptimStepRequest
+            if v.Type == nil {
+                value := "optim_step"
+                v.Type = &value
+            }
+            if v.OptimizerParams != nil && v.AdamParams != (AdamParams{}) {
+                return nil, fmt.Errorf("provide one set of optimizer step parameters")
+            }
+            if v.OptimizerParams == nil {
+                return json.Marshal(wire(v))
+            }
+            return json.Marshal(struct {
+                wire
+                AdamParams *AdamParams `json:"adam_params,omitempty"`
+            }{wire: wire(v)})
+        }''')
+    elif defaults:
         out.append(f'func (v {name}) MarshalJSON() ([]byte,error) {{type wire {name};' + ';'.join(defaults) + ';return json.Marshal(wire(v))}')
 text = '\n'.join(out) + '\n'
-if 'time.Time' in text:
-    text = text.replace('import "encoding/json"', 'import ("encoding/json";"time")')
+text = text.replace('import "encoding/json"', 'import ("encoding/json"; "fmt"; "time")')
 OUTPUT.parent.mkdir(parents=True, exist_ok=True)
 OUTPUT.write_text(text)
 subprocess.run(['gofmt', '-w', str(OUTPUT)], check=True)

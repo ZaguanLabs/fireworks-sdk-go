@@ -329,9 +329,19 @@ behaviors are represented explicitly rather than copied literally:
   `Future` wrappers.
 - Pydantic model mutation is not needed; Go uses typed structs and maps.
 
+## Training credentials and tiers
+
+Use `FiretitanServiceClientOptions.WorkloadIdentity` or `WithTrainingWorkloadIdentity` for the REST client and trainer manager. Deployment managers and samplers accept `WithDeploymentWorkloadIdentity` and `WithDeploymentSamplerWorkloadIdentity`. Supply a single credential source. The default control-plane exchange endpoint is `https://gateway.fireworks.ai/v1/oauth/token`. Related clients share the exchange cache and refresh once on a 401. Workers can open a credential-free sampler handle with `FiretitanSamplingClientFromHandleWithWorkloadIdentity`.
+
+When a host renews keys in place, point `FIREWORKS_API_KEY_FILE` to the mounted key. A matching key is reread on each request. An empty or unreadable file leaves the last usable key in effect. Unrelated explicit keys and JWTs remain static.
+
+Set `TrainingTier` in `CreateFiretitanTrainingClientOptions` or `CreateTrainingClientFromStateOptions` to `TrainingTierFree` or `TrainingTierPaid` for serverless runs. A run setting overrides `FIREWORKS_TRAINING_TIER`. Leaving both unset uses the server default. Handle non-retryable tier refusals with `errors.As` and `*sdk.FreeTierError`. Ordinary free-tier rate limits still retry.
+
+Choose `OptimizerAdamW` or `OptimizerDiMuon` in the provisioning configuration. DiMuon requires LoRA without a projection head. Pass `*sdk.DimuonParams` to `OptimStep` for a DiMuon model. Full-state resume checks the optimizer recorded in the checkpoint.
+
 ## Native training protocol and reserved sessions
 
-`NewNativeTrainingRuntime(restClient, sessionID)` implements the JSON training protocol. Pass it as `CreateFiretitanTrainingClientOptions.ComputeBackend` to create a model on an existing trainer endpoint. The model client then exposes state, adapter and weight-sync operations. `training/types` contains generated wire models and the upstream v2 protobuf schema. Caller contexts bound future polling and result downloads.
+`NewNativeTrainingRuntime(restClient, sessionID)` negotiates protobuf v2 or JSON v1 per trainer. Pass it as `CreateFiretitanTrainingClientOptions.ComputeBackend` to create a model on an existing trainer endpoint. The model client then exposes state, adapter and weight-sync operations. `training/types` contains generated wire models and the upstream v2 protobuf schema. Caller contexts bound future polling and result downloads.
 
 For a reserved serverless session, persist a unique `ts-...` session ID and ownership marker before calling `api.ReserveTrainingSession(ctx, id, marker)`. Use `api.GetTrainingSession(ctx, fullName)` to reconcile an interrupted reservation. The full name is `accounts/ACCOUNT/trainingSessions/SESSION`. A missing session returns `nil, nil`.
 
@@ -366,4 +376,11 @@ rustup toolchain install 1.94.0 --profile minimal --target wasm32-wasip1
 rustup run 1.94.0 zsh training/sdk/internal/hftokenizer/build.zsh
 ```
 
-For lifecycle, checkpoint, replay and TITO changes, see the [1.2.39 release matrix](parity-1.2.39.md).
+For lifecycle, checkpoint, replay and TITO changes, see the [1.2.44 release matrix](parity-1.2.44.md).
+
+
+## Isolated TITO sidecar builds
+
+Call `tito.RuntimeFiles(moduleRoot)` with the root of a matching Go SDK checkout. Write the returned bytes at their module-relative paths in a fresh directory. The manifest includes the SDK packages, generated protobuf bindings, embedded tokenizer and license notices. Supply your application, renderer and sampling configuration separately. Fetch the modules pinned in `go.mod` before moving to an offline builder.
+
+Use `TrajectoryDriftPolicy` to configure exact joins and continuation after length limits. Set `SidecarOptions.MaxPolicyCalls` to cap policy sampling. `StartUnix` serves the sidecar over a private Unix socket.

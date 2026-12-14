@@ -1,8 +1,9 @@
-// Code generated from Fireworks Python SDK 1.2.39 training types. DO NOT EDIT.
+// Code generated from Fireworks Python SDK 1.2.44 training types. DO NOT EDIT.
 package types
 
 import (
 	"encoding/json"
+	"fmt"
 	"time"
 )
 
@@ -14,11 +15,26 @@ type LossFnOutput = map[string]TensorData
 type LossFnType = string
 type ModelID = string
 type ModelInputChunk = any
+type OptimParams = any
+type OptimizerConfig = any
 type RequestID = string
 type Severity = string
 type StopReason = string
 type TelemetryEvent = any
 type TensorDtype = string
+type AdamOptimizerConfig struct {
+	Type *string `json:"type,omitempty"`
+}
+
+func (v AdamOptimizerConfig) MarshalJSON() ([]byte, error) {
+	type wire AdamOptimizerConfig
+	if v.Type == nil {
+		value := "adamw"
+		v.Type = &value
+	}
+	return json.Marshal(wire(v))
+}
+
 type AdamParams struct {
 	EmitGradNormMetrics any      `json:"emit_grad_norm_metrics,omitempty"`
 	LearningRate        *float64 `json:"learning_rate,omitempty"`
@@ -145,13 +161,14 @@ func (v ClientConfigResponse) MarshalJSON() ([]byte, error) {
 }
 
 type CreateModelRequest struct {
-	ProjectionHeadDim *int           `json:"projection_head_dim,omitempty"`
-	SessionID         string         `json:"session_id"`
-	ModelSeqID        int            `json:"model_seq_id"`
-	BaseModel         string         `json:"base_model"`
-	UserMetadata      map[string]any `json:"user_metadata,omitempty"`
-	LoraConfig        *LoraConfig    `json:"lora_config,omitempty"`
-	Type              *string        `json:"type,omitempty"`
+	OptimizerConfig   OptimizerConfig `json:"optimizer_config,omitempty"`
+	ProjectionHeadDim *int            `json:"projection_head_dim,omitempty"`
+	SessionID         string          `json:"session_id"`
+	ModelSeqID        int             `json:"model_seq_id"`
+	BaseModel         string          `json:"base_model"`
+	UserMetadata      map[string]any  `json:"user_metadata,omitempty"`
+	LoraConfig        *LoraConfig     `json:"lora_config,omitempty"`
+	Type              *string         `json:"type,omitempty"`
 }
 
 func (v CreateModelRequest) MarshalJSON() ([]byte, error) {
@@ -251,6 +268,47 @@ type Datum struct {
 	LossFnInputs LossFnInputs `json:"loss_fn_inputs"`
 	ModelInput   ModelInput   `json:"model_input"`
 }
+type DimuonOptimizerConfig struct {
+	Type *string `json:"type,omitempty"`
+}
+
+func (v DimuonOptimizerConfig) MarshalJSON() ([]byte, error) {
+	type wire DimuonOptimizerConfig
+	if v.Type == nil {
+		value := "dimuon"
+		v.Type = &value
+	}
+	return json.Marshal(wire(v))
+}
+
+type DimuonParams struct {
+	Type                *string  `json:"type,omitempty"`
+	LearningRate        float64  `json:"learning_rate"`
+	Beta1               *float64 `json:"beta1,omitempty"`
+	GradClipNorm        *float64 `json:"grad_clip_norm,omitempty"`
+	EmitGradNormMetrics any      `json:"emit_grad_norm_metrics,omitempty"`
+}
+
+func (v DimuonParams) MarshalJSON() ([]byte, error) {
+	type wire DimuonParams
+	if v.Type == nil {
+		value := "dimuon"
+		v.Type = &value
+	}
+	if v.Beta1 == nil {
+		value := float64(0.9)
+		v.Beta1 = &value
+	}
+	if v.GradClipNorm == nil {
+		value := float64(0.0)
+		v.GradClipNorm = &value
+	}
+	if v.EmitGradNormMetrics == nil {
+		v.EmitGradNormMetrics = false
+	}
+	return json.Marshal(wire(v))
+}
+
 type DmelChunk struct {
 	Dmel any     `json:"dmel"`
 	Type *string `json:"type,omitempty"`
@@ -445,10 +503,11 @@ type ModelInput struct {
 	SampleExtraReferences  map[string]any    `json:"sample_extra_references,omitempty"`
 }
 type OptimStepRequest struct {
-	AdamParams AdamParams `json:"adam_params"`
-	ModelID    ModelID    `json:"model_id"`
-	SeqID      *int       `json:"seq_id,omitempty"`
-	Type       *string    `json:"type,omitempty"`
+	AdamParams      AdamParams    `json:"adam_params,omitempty"`
+	OptimizerParams *DimuonParams `json:"optimizer_params,omitempty"`
+	ModelID         ModelID       `json:"model_id"`
+	SeqID           *int          `json:"seq_id,omitempty"`
+	Type            *string       `json:"type,omitempty"`
 }
 
 func (v OptimStepRequest) MarshalJSON() ([]byte, error) {
@@ -457,7 +516,16 @@ func (v OptimStepRequest) MarshalJSON() ([]byte, error) {
 		value := "optim_step"
 		v.Type = &value
 	}
-	return json.Marshal(wire(v))
+	if v.OptimizerParams != nil && v.AdamParams != (AdamParams{}) {
+		return nil, fmt.Errorf("provide one set of optimizer step parameters")
+	}
+	if v.OptimizerParams == nil {
+		return json.Marshal(wire(v))
+	}
+	return json.Marshal(struct {
+		wire
+		AdamParams *AdamParams `json:"adam_params,omitempty"`
+	}{wire: wire(v)})
 }
 
 type OptimStepResponse struct {
@@ -722,10 +790,11 @@ type UnloadModelResponse struct {
 	Type    *string `json:"type,omitempty"`
 }
 type WeightsInfoResponse struct {
-	BaseModel    string `json:"base_model"`
-	IsLora       bool   `json:"is_lora"`
-	LoraRank     *int   `json:"lora_rank,omitempty"`
-	TrainUnembed *bool  `json:"train_unembed,omitempty"`
-	TrainMlp     *bool  `json:"train_mlp,omitempty"`
-	TrainAttn    *bool  `json:"train_attn,omitempty"`
+	BaseModel       string          `json:"base_model"`
+	IsLora          bool            `json:"is_lora"`
+	LoraRank        *int            `json:"lora_rank,omitempty"`
+	OptimizerConfig OptimizerConfig `json:"optimizer_config,omitempty"`
+	TrainUnembed    *bool           `json:"train_unembed,omitempty"`
+	TrainMlp        *bool           `json:"train_mlp,omitempty"`
+	TrainAttn       *bool           `json:"train_attn,omitempty"`
 }

@@ -6,6 +6,8 @@ import (
 )
 
 type TrainingClientKey struct {
+	TrainingTier      TrainingTier
+	Optimizer         OptimizerFamily
 	ProjectionHeadDim int
 	LoraInitMethod    string
 	BaseModel         string
@@ -107,4 +109,10 @@ func DuplicateTrainingClientError(key TrainingClientKey) error {
 		key.BaseModel,
 		key.LoraRank,
 	)
+}
+
+func (r *TrainingClientConfigRegistry) forget(key TrainingClientKey) {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	delete(r.created, key)
 }
