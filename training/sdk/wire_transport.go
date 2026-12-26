@@ -68,6 +68,22 @@ func (r *NativeTrainingRuntime) callTrainer(ctx context.Context, method, op stri
 		headers[TrainingTierHeader] = string(tier)
 	}
 	v1 := func() (map[string]any, error) {
+		if op == "create_custom_loss" {
+			return nil, fmt.Errorf("custom loss registration requires v2")
+		}
+		if op == "forward" || op == "forward_backward" {
+			m, _ := body.(map[string]any)
+			input, _ := m[op+"_input"].(map[string]any)
+			data, _ := input["data"].([]TrainingDatum)
+			for _, d := range data {
+				if d.Advantage != nil || d.ModelInput["rollout_tokens_references"] != nil {
+					return nil, fmt.Errorf("rollout references and scalar advantages require Training API v2")
+				}
+			}
+			if fmt.Sprint(input["loss_fn"]) == "custom" {
+				return nil, fmt.Errorf("custom loss graphs require Training API v2")
+			}
+		}
 		if needsSequence(op, body) {
 			if _, err := json.Marshal(body); err != nil {
 				return nil, err
@@ -200,6 +216,8 @@ func decodeProtobuf(resp *http.Response, data []byte, op, expected string) (map[
 	}
 	var msg proto.Message
 	switch op {
+	case "create_custom_loss":
+		msg = &pb.CreateCustomLossResponse{}
 	case "create_session":
 		msg = &pb.CreateSessionResponse{}
 	case "get_info":
@@ -238,10 +256,10 @@ func decodeProtobuf(resp *http.Response, data []byte, op, expected string) (map[
 		for _, name := range m.SupportedModels {
 			models = append(models, map[string]any{"model_name": name, "max_context_length": m.MaxRequestSeqLen})
 		}
-		return map[string]any{"supported_models": models}, nil
+		return map[string]any{"supported_models": models, "supports_custom_loss_graph": m.GetSupportsCustomLossGraph()}, nil
 	case *pb.GetInfoResponse:
 		tokenizer, _, _ := strings.Cut(m.TokenizerId, ":")
-		return map[string]any{"type": "get_info", "model_id": m.ModelId, "model_name": m.ModelName, "is_lora": m.IsLora, "lora_rank": m.LoraRank, "model_data": map[string]any{"arch": m.Architecture, "model_name": m.ModelName, "tokenizer_id": tokenizer}}, nil
+		return map[string]any{"type": "get_info", "supports_custom_loss_graph": m.GetLossCapabilities().GetSupportsCustomLossGraph(), "supports_rollout_tokens_references": m.SupportsRolloutTokensReferences, "model_id": m.ModelId, "model_name": m.ModelName, "is_lora": m.IsLora, "lora_rank": m.LoraRank, "model_data": map[string]any{"arch": m.Architecture, "model_name": m.ModelName, "tokenizer_id": tokenizer}}, nil
 	case *pb.SessionHeartbeatResponse:
 		return map[string]any{"type": "session_heartbeat"}, nil
 	case *pb.TelemetryResponse:
@@ -259,7 +277,7 @@ func wireError(e *pb.Error, h http.Header, status int) error {
 	if category == "" {
 		category = e.Category
 	}
-	return &NativeTrainingError{Status: status, RequestID: h.Get(requestHeader), Category: category, Message: e.Message}
+	return &NativeTrainingError{Status: status, RequestID: h.Get(requestHeader), Category: category, Message: e.Message, RetryAfter: ParseRetryAfter(&http.Response{Header: h})}
 }
 
 func decodeFuture(m *pb.FutureResponse, h http.Header, expected string) (map[string]any, error) {
@@ -279,7 +297,15 @@ func decodeFuture(m *pb.FutureResponse, h http.Header, expected string) (map[str
 	switch kind {
 	case "pending":
 		pending := m.GetPending()
-		return map[string]any{"type": "try_again", "progress": pending.Progress, "checkpoint_loading": pending.CheckpointLoading, "message": pending.Message}, nil
+		out := map[string]any{"type": "try_again", "progress": pending.Progress, "checkpoint_loading": pending.CheckpointLoading, "message": pending.Message}
+		if q := pending.QueueSnapshot; q != nil {
+			snapshot := map[string]any{"running": q.Running}
+			if q.EstimatedWaitSeconds != nil {
+				snapshot["estimated_wait_seconds"] = *q.EstimatedWaitSeconds
+			}
+			out["queue_snapshot"] = snapshot
+		}
+		return out, nil
 	case "metadata":
 		return map[string]any{"status": "complete_metadata", "response_payload_size": m.GetMetadata().ResponsePayloadSize}, nil
 	}
@@ -324,6 +350,7 @@ func decodeFuture(m *pb.FutureResponse, h http.Header, expected string) (map[str
 		fields["type"] = kind
 		fields["model_id"] = model
 		fields["supports_router_replay"] = c.SupportsRouterReplay
+		fields["supports_rollout_tokens_references"] = c.SupportsRolloutTokensReferences
 		fields["supports_rdma_weight_sync"] = c.SupportsRdmaWeightSync
 		fields["rdma_weight_sync_enabled"] = c.RdmaWeightSyncEnabled
 		if c.R3StoreId != "" {
@@ -346,14 +373,27 @@ func decodeFuture(m *pb.FutureResponse, h http.Header, expected string) (map[str
 }
 
 type trainingProgress struct {
-	stage string
-	tenth int
-	last  time.Time
+	running bool
+	stage   string
+	tenth   int
+	last    time.Time
 }
 
 var progressPercent = regexp.MustCompile(`([0-9]+)%`)
 
 func (p *trainingProgress) log(op, id string, body, pending map[string]any) {
+	if q, ok := pending["queue_snapshot"].(map[string]any); ok {
+		if q["running"] == true {
+			if !p.running {
+				slog.Info("Training operation running", "operation", op, "request_id", id)
+			}
+			p.running = true
+		} else if wait, ok := q["estimated_wait_seconds"]; ok {
+			slog.Info("Training operation queued", "operation", op, "request_id", id, "estimated_wait_seconds", wait)
+		} else {
+			slog.Info("Training operation queued", "operation", op, "request_id", id)
+		}
+	}
 	progress := stringFromAny(pending["progress"])
 	waiting := progress == "" && pending["checkpoint_loading"] == true
 	if progress == "" && pending["checkpoint_loading"] == true {

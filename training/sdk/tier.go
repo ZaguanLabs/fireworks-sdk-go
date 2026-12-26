@@ -3,18 +3,37 @@ package sdk
 import (
 	"encoding/json"
 	"fmt"
+	"log/slog"
+	"net/http"
 	"os"
 	"strings"
+	"sync"
 )
 
 type TrainingTier string
 
 const (
-	TrainingTierFree   TrainingTier = "free"
-	TrainingTierPaid   TrainingTier = "paid"
-	TrainingTierEnv                 = "FIREWORKS_TRAINING_TIER"
-	TrainingTierHeader              = "Fireworks-Training-Tier"
+	TrainingTierFree        TrainingTier = "free"
+	TrainingTierPaid        TrainingTier = "paid"
+	TrainingTierEnv                      = "FIREWORKS_TRAINING_TIER"
+	TrainingTierHeader                   = "Fireworks-Training-Tier"
+	FreeTierRateLimited                  = "FREE_TIER_RATE_LIMITED"
+	FreeTierRateLimitNotice              = "Free tier rate limit hit. Retrying. Paid runs have higher limits."
 )
+
+type rateLimitNotice struct{ once sync.Once }
+
+func (n *rateLimitNotice) observe(status int, headers http.Header, data []byte) {
+	if n == nil || status != http.StatusTooManyRequests {
+		return
+	}
+	if headers.Get("Fireworks-Rejection-Reason") != FreeTierRateLimited {
+		if reason, _ := parseTrainingErrorInfo(data); reason != FreeTierRateLimited {
+			return
+		}
+	}
+	n.once.Do(func() { slog.Warn(FreeTierRateLimitNotice) })
+}
 
 func (tier TrainingTier) validate() error {
 	if tier != "" && tier != TrainingTierFree && tier != TrainingTierPaid {
@@ -42,7 +61,7 @@ type FreeTierError struct{ *TrainingAPIError }
 func (e *FreeTierError) Unwrap() error { return e.TrainingAPIError }
 
 func IsFreeTierReason(reason string) bool {
-	return reason != "FREE_TIER_RATE_LIMITED" && (strings.HasPrefix(reason, "FREE_TIER_") || strings.HasPrefix(reason, "TRAINING_TIER_") || reason == "PAYMENT_METHOD_REQUIRED")
+	return reason != FreeTierRateLimited && (strings.HasPrefix(reason, "FREE_TIER_") || strings.HasPrefix(reason, "TRAINING_TIER_") || reason == "PAYMENT_METHOD_REQUIRED")
 }
 
 // Preserve the existing ParseTrainingAPIError return type for callers inspecting fields.

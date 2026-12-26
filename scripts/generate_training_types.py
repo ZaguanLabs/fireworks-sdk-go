@@ -7,9 +7,9 @@ import subprocess
 from pathlib import Path
 
 REPO = Path(__file__).resolve().parent.parent
-VERSION = '1.2.44'
+VERSION = '1.2.49'
 ROOT = f'fireworks_ai-{VERSION}'
-SOURCE = REPO / f'docs/fireworks-py/{ROOT}/dist/{ROOT}/src/fireworks/training/sdk/types'
+SOURCE = REPO / f'docs/fireworks-py/{ROOT}/dist/{ROOT}/training/sdk/types'
 OUTPUT = REPO / 'training/types/generated.go'
 classes, aliases, enums = {}, {}, {}
 paths = sorted(SOURCE.glob('*.py')) + sorted((SOURCE / '_pydantic_types').glob('*.py'))
@@ -58,6 +58,8 @@ def go_type(node):
         if name in ('Dict', 'dict', 'Mapping'):
             return 'map[string]' + go_type(args[-1])
         if name == 'Literal':
+            if all(isinstance(arg, ast.Constant) and type(arg.value) is int for arg in args):
+                return 'int'
             return 'bool' if isinstance(args[0], ast.Constant) and isinstance(args[0].value, bool) else 'string'
         if name == 'Union':
             values = [x for x in args if not isinstance(x, ast.Constant) or x.value is not None]
@@ -137,6 +139,18 @@ for name, node in sorted(classes.items()):
                 wire
                 AdamParams *AdamParams `json:"adam_params,omitempty"`
             }{wire: wire(v)})
+        }''')
+    elif name == 'TensorData':
+        out.append('''// Preserve the distinction between an explicit scalar shape and an implicit vector.
+        func (v TensorData) MarshalJSON() ([]byte, error) {
+            type wire TensorData
+            if v.Shape == nil {
+                return json.Marshal(wire(v))
+            }
+            return json.Marshal(struct {
+                wire
+                Shape []int `json:"shape"`
+            }{wire(v), v.Shape})
         }''')
     elif defaults:
         out.append(f'func (v {name}) MarshalJSON() ([]byte,error) {{type wire {name};' + ';'.join(defaults) + ';return json.Marshal(wire(v))}')

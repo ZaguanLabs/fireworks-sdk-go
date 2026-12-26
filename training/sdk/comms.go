@@ -15,6 +15,8 @@ const (
 
 // CreateModelResponse retains per-model optional trainer capabilities.
 type CreateModelResponse struct {
+	SupportsRolloutTokensReferences  *bool               `json:"supports_rollout_tokens_references,omitempty"`
+	SupportsCustomLossGraph          *bool               `json:"supports_custom_loss_graph,omitempty"`
 	SupportsMCScoreCentering         *bool               `json:"supports_mc_score_centering,omitempty"`
 	SupportsTopKScoreCentering       *bool               `json:"supports_topk_score_centering,omitempty"`
 	SupportsReinforce                *bool               `json:"supports_reinforce,omitempty"`
@@ -39,6 +41,8 @@ type TrainingModelCreator interface {
 
 func (c *FiretitanTrainingClient) ApplyModelCreationResponse(response CreateModelResponse) {
 	c.ModelID = response.ModelID
+	c.SupportsRolloutTokensReferences = response.SupportsRolloutTokensReferences != nil && *response.SupportsRolloutTokensReferences
+	c.SupportsCustomLossGraph = response.SupportsCustomLossGraph != nil && *response.SupportsCustomLossGraph
 	c.SupportsReinforce = response.SupportsReinforce != nil && *response.SupportsReinforce
 	c.SupportsScoreCentering = response.SupportsScoreCentering != nil && *response.SupportsScoreCentering
 	c.SupportsPolicyImportanceSampling = response.SupportsPolicyImportanceSampling != nil && *response.SupportsPolicyImportanceSampling
@@ -80,6 +84,9 @@ func (o ForwardBackwardOptions) RequestBody() map[string]any {
 	return body
 }
 func (c *FiretitanTrainingClient) ValidateRoutingData(data []TrainingDatum) error {
+	if err := c.validateRollouts(data); err != nil {
+		return err
+	}
 	return validateRoutingData(data, c.RoutingMatrixFormat, c.R3StoreID)
 }
 
@@ -112,7 +119,7 @@ func (r *CreateModelResponse) UnmarshalJSON(data []byte) error {
 		return err
 	}
 	flags := map[string]json.RawMessage{}
-	for _, key := range []string{"supports_mc_score_centering", "supports_topk_score_centering", "supports_reinforce", "supports_score_centering", "supports_policy_importance_sampling", "supports_policy_diagnostics", "rdma_weight_sync_enabled"} {
+	for _, key := range []string{"supports_rollout_tokens_references", "supports_custom_loss_graph", "supports_mc_score_centering", "supports_topk_score_centering", "supports_reinforce", "supports_score_centering", "supports_policy_importance_sampling", "supports_policy_diagnostics", "rdma_weight_sync_enabled"} {
 		flags[key] = raw[key]
 		delete(raw, key)
 	}
@@ -147,6 +154,10 @@ func (r *CreateModelResponse) UnmarshalJSON(data []byte) error {
 			flag = &value
 		}
 		switch key {
+		case "supports_rollout_tokens_references":
+			out.SupportsRolloutTokensReferences = flag
+		case "supports_custom_loss_graph":
+			out.SupportsCustomLossGraph = flag
 		case "supports_mc_score_centering":
 			out.SupportsMCScoreCentering = flag
 		case "supports_topk_score_centering":

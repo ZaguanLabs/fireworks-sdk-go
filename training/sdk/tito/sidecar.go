@@ -904,7 +904,7 @@ func (s *Sidecar) complete(ctx context.Context, t *trajectory, request ChatReque
 			return CallResult{}, &Error{Code: "tito_affinity_override", Status: 400, Message: "request overrides trajectory affinity: " + k}
 		}
 	}
-	for _, k := range []string{"additional_headers_snapshot", "logical_request_id", "max_seq_len", "n", "echo", "stop", "prompt", "stream", "raw_output", "perf_metrics_in_response"} {
+	for _, k := range []string{"additional_headers_snapshot", "include_rollout_tokens", "logical_request_id", "max_seq_len", "n", "echo", "rollout_tokens_format", "stop", "prompt", "stream", "raw_output", "perf_metrics_in_response"} {
 		if _, found := extra[k]; found {
 			return CallResult{}, &Error{Code: "tito_invalid_sampling_field", Status: 400, Message: "request overrides internal sampling field: " + k}
 		}

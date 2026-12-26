@@ -1,4 +1,4 @@
-// Code generated from Fireworks Python SDK 1.2.44 training types. DO NOT EDIT.
+// Code generated from Fireworks Python SDK 1.2.49 training types. DO NOT EDIT.
 package types
 
 import (
@@ -8,6 +8,8 @@ import (
 )
 
 type CheckpointType = string
+type CustomLossInputRank = int
+type CustomLossNodeOp = string
 type EventType = string
 type FutureRetrieveResponse = any
 type LossFnInputs = map[string]TensorData
@@ -160,6 +162,37 @@ func (v ClientConfigResponse) MarshalJSON() ([]byte, error) {
 	return json.Marshal(wire(v))
 }
 
+type CreateCustomLossRequest struct {
+	CustomLossSeqID int               `json:"custom_loss_seq_id"`
+	Name            string            `json:"name"`
+	Inputs          []CustomLossInput `json:"inputs"`
+	Graph           CustomLossGraph   `json:"graph"`
+	Type            *string           `json:"type,omitempty"`
+}
+
+func (v CreateCustomLossRequest) MarshalJSON() ([]byte, error) {
+	type wire CreateCustomLossRequest
+	if v.Type == nil {
+		value := "create_custom_loss"
+		v.Type = &value
+	}
+	return json.Marshal(wire(v))
+}
+
+type CreateCustomLossResponse struct {
+	LossID string  `json:"loss_id"`
+	Type   *string `json:"type,omitempty"`
+}
+
+func (v CreateCustomLossResponse) MarshalJSON() ([]byte, error) {
+	type wire CreateCustomLossResponse
+	if v.Type == nil {
+		value := "create_custom_loss"
+		v.Type = &value
+	}
+	return json.Marshal(wire(v))
+}
+
 type CreateModelRequest struct {
 	OptimizerConfig   OptimizerConfig `json:"optimizer_config,omitempty"`
 	ProjectionHeadDim *int            `json:"projection_head_dim,omitempty"`
@@ -181,12 +214,17 @@ func (v CreateModelRequest) MarshalJSON() ([]byte, error) {
 }
 
 type CreateModelResponse struct {
-	ModelID ModelID `json:"model_id"`
-	Type    *string `json:"type,omitempty"`
+	SupportsCustomLossGraph *bool   `json:"supports_custom_loss_graph,omitempty"`
+	ModelID                 ModelID `json:"model_id"`
+	Type                    *string `json:"type,omitempty"`
 }
 
 func (v CreateModelResponse) MarshalJSON() ([]byte, error) {
 	type wire CreateModelResponse
+	if v.SupportsCustomLossGraph == nil {
+		value := false
+		v.SupportsCustomLossGraph = &value
+	}
 	if v.Type == nil {
 		value := "create_model"
 		v.Type = &value
@@ -264,9 +302,35 @@ type Cursor struct {
 	Limit      int `json:"limit"`
 	TotalCount int `json:"total_count"`
 }
+type CustomLossGraph struct {
+	Format *int             `json:"format,omitempty"`
+	Nodes  []CustomLossNode `json:"nodes"`
+}
+
+func (v CustomLossGraph) MarshalJSON() ([]byte, error) {
+	type wire CustomLossGraph
+	if v.Format == nil {
+		value := 1
+		v.Format = &value
+	}
+	return json.Marshal(wire(v))
+}
+
+type CustomLossInput struct {
+	Name string              `json:"name"`
+	Rank CustomLossInputRank `json:"rank"`
+}
+type CustomLossNode struct {
+	Op     CustomLossNodeOp `json:"op"`
+	Name   string           `json:"name"`
+	Target string           `json:"target"`
+	Args   []any            `json:"args,omitempty"`
+	Kwargs map[string]any   `json:"kwargs,omitempty"`
+}
 type Datum struct {
 	LossFnInputs LossFnInputs `json:"loss_fn_inputs"`
 	ModelInput   ModelInput   `json:"model_input"`
+	Advantage    *float64     `json:"advantage,omitempty"`
 }
 type DimuonOptimizerConfig struct {
 	Type *string `json:"type,omitempty"`
@@ -395,16 +459,38 @@ func (v GetInfoRequest) MarshalJSON() ([]byte, error) {
 }
 
 type GetInfoResponse struct {
-	Type      *string   `json:"type,omitempty"`
-	ModelData ModelData `json:"model_data"`
-	ModelID   ModelID   `json:"model_id"`
-	IsLora    *bool     `json:"is_lora,omitempty"`
-	LoraRank  *int      `json:"lora_rank,omitempty"`
-	ModelName *string   `json:"model_name,omitempty"`
+	Type                    *string   `json:"type,omitempty"`
+	ModelData               ModelData `json:"model_data"`
+	SupportsCustomLossGraph *bool     `json:"supports_custom_loss_graph,omitempty"`
+	ModelID                 ModelID   `json:"model_id"`
+	IsLora                  *bool     `json:"is_lora,omitempty"`
+	LoraRank                *int      `json:"lora_rank,omitempty"`
+	ModelName               *string   `json:"model_name,omitempty"`
 }
+
+func (v GetInfoResponse) MarshalJSON() ([]byte, error) {
+	type wire GetInfoResponse
+	if v.SupportsCustomLossGraph == nil {
+		value := false
+		v.SupportsCustomLossGraph = &value
+	}
+	return json.Marshal(wire(v))
+}
+
 type GetServerCapabilitiesResponse struct {
-	SupportedModels []SupportedModel `json:"supported_models"`
+	SupportsCustomLossGraph *bool            `json:"supports_custom_loss_graph,omitempty"`
+	SupportedModels         []SupportedModel `json:"supported_models"`
 }
+
+func (v GetServerCapabilitiesResponse) MarshalJSON() ([]byte, error) {
+	type wire GetServerCapabilitiesResponse
+	if v.SupportsCustomLossGraph == nil {
+		value := false
+		v.SupportsCustomLossGraph = &value
+	}
+	return json.Marshal(wire(v))
+}
+
 type HealthResponse struct {
 	Status string `json:"status"`
 }
@@ -495,12 +581,13 @@ type ModelData struct {
 	TokenizerID *string `json:"tokenizer_id,omitempty"`
 }
 type ModelInput struct {
-	Chunks                 []ModelInputChunk `json:"chunks"`
-	RoutingReferences      map[string]any    `json:"routing_references,omitempty"`
-	RoutingMatrixFormat    *string           `json:"routing_matrix_format,omitempty"`
-	TopSamplingReferences  map[string]any    `json:"top_sampling_references,omitempty"`
-	SamplingMaskReferences map[string]any    `json:"sampling_mask_references,omitempty"`
-	SampleExtraReferences  map[string]any    `json:"sample_extra_references,omitempty"`
+	Chunks                  []ModelInputChunk `json:"chunks"`
+	RoutingReferences       map[string]any    `json:"routing_references,omitempty"`
+	RoutingMatrixFormat     *string           `json:"routing_matrix_format,omitempty"`
+	TopSamplingReferences   map[string]any    `json:"top_sampling_references,omitempty"`
+	SamplingMaskReferences  map[string]any    `json:"sampling_mask_references,omitempty"`
+	SampleExtraReferences   map[string]any    `json:"sample_extra_references,omitempty"`
+	RolloutTokensReferences map[string]any    `json:"rollout_tokens_references,omitempty"`
 }
 type OptimStepRequest struct {
 	AdamParams      AdamParams    `json:"adam_params,omitempty"`
@@ -742,6 +829,19 @@ type TensorData struct {
 	SparseCrowIndices []int       `json:"sparse_crow_indices,omitempty"`
 	SparseColIndices  []int       `json:"sparse_col_indices,omitempty"`
 }
+
+// Preserve the distinction between an explicit scalar shape and an implicit vector.
+func (v TensorData) MarshalJSON() ([]byte, error) {
+	type wire TensorData
+	if v.Shape == nil {
+		return json.Marshal(wire(v))
+	}
+	return json.Marshal(struct {
+		wire
+		Shape []int `json:"shape"`
+	}{wire(v), v.Shape})
+}
+
 type TopkPromptLogprobs struct {
 	TokenIds any `json:"token_ids"`
 	Logprobs any `json:"logprobs"`

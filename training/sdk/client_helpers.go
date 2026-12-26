@@ -13,7 +13,7 @@ import (
 const (
 	DefaultFireworksAPIURL           = "https://api.fireworks.ai"
 	CrossJobCheckpointRefPrefix      = "cross_job://"
-	SamplingClientFromTrainerMessage = "FiretitanTrainingClient does not support save_weights_and_get_sampling_client(). Fireworks serves sampling from a separate hot-load inference deployment, not from an in-service ephemeral sampling session as Tinker's managed service does. Save a sampler snapshot and open a sampling client against the deployment instead:\n    saved = training_client.save_weights_for_sampler(name).result()\n    sampler = service.create_sampling_client(model_path=saved.path)\nThe SDK resolves base vs. delta hot-load automatically from the snapshot chain."
+	SamplingClientFromTrainerMessage = "SaveWeightsAndGetSamplingClient requires a checkpoint saver and either a serverless training session or a linked sampling deployment. For an external deployment, use SaveWeightsForSampler and then CreateSamplingClient with the saved path."
 )
 
 var FiretitanTinkerClientConfig = map[string]bool{

@@ -36,8 +36,8 @@ func TestVersionMatchesPythonSDK(t *testing.T) {
 	if Title != "fireworks" {
 		t.Fatalf("Title = %q, want %q", Title, "fireworks")
 	}
-	if Version != "1.2.44" {
-		t.Fatalf("Version = %q, want %q", Version, "1.2.44")
+	if Version != "1.2.49" {
+		t.Fatalf("Version = %q, want %q", Version, "1.2.49")
 	}
 }
 
@@ -6302,7 +6302,6 @@ func TestReinforcementFineTuningStepsTypedAllParamsUsePythonAliases(t *testing.T
 				"evalAutoCarveout",
 				"evaluationDataset",
 				"forwardOnly",
-				"hotLoadDeploymentId",
 				"keepAlive",
 				"lossConfig",
 				"nodeCount",
@@ -6317,7 +6316,7 @@ func TestReinforcementFineTuningStepsTypedAllParamsUsePythonAliases(t *testing.T
 					t.Errorf("create body missing %q: %#v", key, body)
 				}
 			}
-			if body["dataset"] != "dataset-1" || body["displayName"] != "Display Name" || body["hotLoadDeploymentId"] != "dep-1" {
+			if body["dataset"] != "dataset-1" || body["displayName"] != "Display Name" || body["hotLoadDeploymentId"] != nil {
 				t.Errorf("create scalar body = %#v", body)
 			}
 			if body["evalAutoCarveout"] != true || body["forwardOnly"] != true || body["keepAlive"] != true || body["serviceMode"] != true {
@@ -6479,7 +6478,6 @@ func TestReinforcementFineTuningStepsTypedAllParamsUsePythonAliases(t *testing.T
 		EvalAutoCarveout:      true,
 		EvaluationDataset:     "eval-dataset",
 		ForwardOnly:           true,
-		HotLoadDeploymentID:   "dep-1",
 		KeepAlive:             true,
 		NodeCount:             0,
 		RewardWeights:         []string{"reward-1"},

@@ -50,8 +50,10 @@ type ServerMetrics struct {
 }
 
 type SampledCompletion struct {
-	SampleExtraReferences  *RoutingReferences
-	SamplingMaskReferences *RoutingReferences
+	RolloutTokensReferences        *RoutingReferences `json:"rollout_tokens_references,omitempty"`
+	RolloutTokensUnavailableReason string             `json:"rollout_tokens_unavailable_reason,omitempty"`
+	SampleExtraReferences          *RoutingReferences
+	SamplingMaskReferences         *RoutingReferences
 
 	TopSamplingReferences    *RoutingReferences
 	RoutingReferences        *RoutingReferences
@@ -191,8 +193,10 @@ func (e *DeploymentSamplerTimeoutError) As(target any) bool {
 }
 
 type FiretitanSampledSequence struct {
-	SampleExtraReferences  *RoutingReferences `json:"sample_extra_references,omitempty"`
-	SamplingMaskReferences *RoutingReferences `json:"sampling_mask_references,omitempty"`
+	RolloutTokensReferences        *RoutingReferences `json:"rollout_tokens_references,omitempty"`
+	RolloutTokensUnavailableReason string             `json:"rollout_tokens_unavailable_reason,omitempty"`
+	SampleExtraReferences          *RoutingReferences `json:"sample_extra_references,omitempty"`
+	SamplingMaskReferences         *RoutingReferences `json:"sampling_mask_references,omitempty"`
 
 	TopSamplingReferences *RoutingReferences `json:"top_sampling_references,omitempty"`
 	RoutingReferences     *RoutingReferences `json:"-"`
@@ -208,8 +212,9 @@ type FiretitanSampleResponse struct {
 }
 
 type FiretitanSamplingParams struct {
-	SamplingMask      any
-	SampleExtraTokens *int
+	IncludeRolloutTokens bool
+	SamplingMask         any
+	SampleExtraTokens    *int
 
 	TopSamplingLogprobs  *int
 	R3TTLSeconds         *int
@@ -248,6 +253,7 @@ func (BackendManagedConcurrency) WindowSize() int                   { return 0 }
 func (BackendManagedConcurrency) StepCompleted() map[string]float64 { return nil }
 
 type CompletionRequestOptions struct {
+	IncludeRolloutTokens bool
 	R3TTLSeconds         *int
 	MaxTokens            int
 	Temperature          float64
@@ -265,10 +271,15 @@ type CompletionRequestOptions struct {
 type CompletionRequester func(context.Context, []int, CompletionRequestOptions) (map[string]any, ServerMetrics, error)
 
 type DeploymentSampler struct {
-	credentials         *trainingCredentials
-	r3Mu                sync.Mutex
-	routingMatrixFormat RoutingMatrixFormat
-	r3StoreID           string
+	freeTierNotice         *rateLimitNotice
+	CacheNamespace         string
+	MinWeightVersion       *int64
+	Inflight               bool
+	RolloutTokensSupported bool
+	credentials            *trainingCredentials
+	r3Mu                   sync.Mutex
+	routingMatrixFormat    RoutingMatrixFormat
+	r3StoreID              string
 
 	r3BindingRequired bool
 	InferenceURL      string
@@ -363,13 +374,14 @@ func NewDeploymentSampler(inferenceURL, model, apiKey string, opts ...Deployment
 	transport.MaxIdleConns = 256
 	transport.MaxIdleConnsPerHost = 64
 	sampler := &DeploymentSampler{
-		InferenceURL: strings.TrimRight(inferenceURL, "/"),
-		Model:        model,
-		APIKey:       apiKey,
-		HTTPClient:   &http.Client{Timeout: 10 * time.Minute, Transport: transport},
-		Now:          time.Now,
-		Sleep:        time.Sleep,
-		RetryJitter:  rand.Float64,
+		freeTierNotice: &rateLimitNotice{},
+		InferenceURL:   strings.TrimRight(inferenceURL, "/"),
+		Model:          model,
+		APIKey:         apiKey,
+		HTTPClient:     &http.Client{Timeout: 10 * time.Minute, Transport: transport},
+		Now:            time.Now,
+		Sleep:          time.Sleep,
+		RetryJitter:    rand.Float64,
 	}
 	for _, opt := range opts {
 		if opt != nil {
@@ -390,6 +402,7 @@ func NewDeploymentSampler(inferenceURL, model, apiKey string, opts ...Deployment
 }
 
 type SampleOptions struct {
+	IncludeRolloutTokens     bool
 	R3TTLSeconds             *int
 	N                        int
 	MaxTokens                int
@@ -604,6 +617,7 @@ func (c *FiretitanSamplingClient) Sample(ctx context.Context, prompt []int, numS
 		Stop:                 params.Stop,
 		Logprobs:             true,
 		Echo:                 opt.IncludePromptLogprobs,
+		IncludeRolloutTokens: params.IncludeRolloutTokens,
 		IncludeRoutingMatrix: params.IncludeRoutingMatrix,
 		R3TTLSeconds:         params.R3TTLSeconds,
 		Extra:                extra,
@@ -623,6 +637,9 @@ func (c *FiretitanSamplingClient) Sample(ctx context.Context, prompt []int, numS
 			return FiretitanSampleResponse{}, err
 		}
 		if usedFallback {
+			if len(completionTokens) > 0 {
+				completion.discardRolloutTokens()
+			}
 			c.DeploymentSampler.warnMissingSamplingLogprobFallback()
 		}
 		if len(completionLogprobs) != len(completionTokens) {
@@ -665,8 +682,9 @@ func (c *FiretitanSamplingClient) Sample(ctx context.Context, prompt []int, numS
 			}
 		}
 		response.Sequences = append(response.Sequences, FiretitanSampledSequence{
-			RoutingReferences:      refs,
-			TopSamplingReferences:  completion.TopSamplingReferences,
+			RoutingReferences:       refs,
+			TopSamplingReferences:   completion.TopSamplingReferences,
+			RolloutTokensReferences: completion.RolloutTokensReferences, RolloutTokensUnavailableReason: completion.RolloutTokensUnavailableReason,
 			SamplingMaskReferences: completion.SamplingMaskReferences,
 			SampleExtraReferences:  completion.SampleExtraReferences,
 			StopReason:             firetitanStopReason(completion.FinishReason),
@@ -968,6 +986,7 @@ func (s *DeploymentSampler) doOneCompletionResult(ctx context.Context, promptIDs
 			RawOutput:            false,
 			Logprobs:             opt.Logprobs,
 			Echo:                 opt.Echo,
+			IncludeRolloutTokens: opt.IncludeRolloutTokens,
 			IncludeRoutingMatrix: opt.IncludeRoutingMatrix,
 			R3TTLSeconds:         opt.R3TTLSeconds,
 			Stop:                 stop,
@@ -1037,7 +1056,7 @@ func (s *DeploymentSampler) doOneCompletionResult(ctx context.Context, promptIDs
 				}
 				echoLast = &n
 			}
-			completions, parseErr := s.parseCompletionsResult(result, promptIDs, opt.MaxSeqLen, opt.Logprobs, opt.IncludeRoutingMatrix, opt.Echo, echoLast, floatFromAny(opt.Extra["top_sampling_logprobs"]) > 0, opt.Extra["sampling_mask"] == "parquet_v1" || opt.Extra["sampling_mask"] == true, floatFromAny(opt.Extra["sample_extra_tokens"]) > 0)
+			completions, parseErr := s.parseCompletionsResult(result, promptIDs, opt.MaxSeqLen, opt.Logprobs, opt.IncludeRoutingMatrix, opt.Echo, echoLast, floatFromAny(opt.Extra["top_sampling_logprobs"]) > 0, opt.Extra["sampling_mask"] == "parquet_v1" || opt.Extra["sampling_mask"] == true, floatFromAny(opt.Extra["sample_extra_tokens"]) > 0, opt.IncludeRolloutTokens)
 			upstreamResponseID := stringFromAny(result["id"])
 			if parseErr != nil {
 				metrics.Error = parseErr.Error()
@@ -1052,6 +1071,9 @@ func (s *DeploymentSampler) doOneCompletionResult(ctx context.Context, promptIDs
 						continue
 					}
 					s.warnMissingSamplingLogprobFallback()
+					if completion.CompletionLen > 0 {
+						completion.discardRolloutTokens()
+					}
 					completion.SamplingLogprobs = make([]*float64, len(completion.InferenceLogprobs))
 					for j, logprob := range completion.InferenceLogprobs {
 						completion.SamplingLogprobs[j] = &logprob
@@ -1104,6 +1126,7 @@ func (s *DeploymentSampler) doOneCompletionResult(ctx context.Context, promptIDs
 		delay := s.retryBackoffDelay(backoff)
 		var statusErr *CompletionHTTPStatusError
 		if errors.As(err, &statusErr) {
+			s.freeTierNotice.observe(statusErr.StatusCode, statusErr.Headers, statusErr.Body)
 			if retryAfter := ParseRetryAfter(&http.Response{Header: statusErr.Headers}, s.Now()); retryAfter != nil && *retryAfter > delay {
 				delay = *retryAfter
 			}
@@ -1640,7 +1663,28 @@ func (s *DeploymentSampler) parseCompletionsResult(result map[string]any, prompt
 		if maxSeqLen > 0 && len(fullTokens) > maxSeqLen {
 			continue
 		}
+		var rollout *RoutingReferences
+		var reason string
+		_, hasRefs := choice["rollout_tokens_references"]
+		_, hasFormat := choice["rollout_tokens_format"]
+		if hasRefs || hasFormat {
+			_, store, _ := s.routingBinding()
+			if store == "" || choice["r3_store_id"] != store || choice["rollout_tokens_format"] != "parquet_v1" || !hasRefs {
+				return nil, fmt.Errorf("incomplete or mismatched rollout tokens capture")
+			}
+			var err error
+			rollout, err = ValidateRolloutTokensReferences(choice["rollout_tokens_references"], store, time.Time{}, 0)
+			if err != nil {
+				return nil, err
+			}
+			if rollout.Length != len(fullTokens) {
+				return nil, fmt.Errorf("rollout references do not align with full token IDs")
+			}
+		} else if len(samplingMask) > 2 && samplingMask[2] {
+			reason = "not_returned_by_deployment"
+		}
 		completions = append(completions, SampledCompletion{
+			RolloutTokensReferences: rollout, RolloutTokensUnavailableReason: reason,
 			Text:                     text,
 			FullTokens:               fullTokens,
 			PromptLen:                len(promptForFull),
@@ -1977,7 +2021,7 @@ func (s *DeploymentSampler) readStreamResponse(reader io.Reader, headers http.He
 				}
 				promptIDs = append([]int{}, next...)
 			}
-			for _, key := range []string{"sample_extra_format", "sample_extra_references", "routing_matrix_format", "r3_store_id", "routing_references", "top_sampling_format", "top_sampling_references", "sampling_mask_format", "sampling_mask_references"} {
+			for _, key := range []string{"rollout_tokens_format", "rollout_tokens_references", "sample_extra_format", "sample_extra_references", "routing_matrix_format", "r3_store_id", "routing_references", "top_sampling_format", "top_sampling_references", "sampling_mask_format", "sampling_mask_references"} {
 				if value, ok := choice[key]; ok {
 					routingMetadata[key] = value
 				}
@@ -2138,6 +2182,7 @@ func sampleOptions(opts ...SampleOptions) SampleOptions {
 		opt.MaxSeqLen = provided.MaxSeqLen
 		opt.Logprobs = provided.Logprobs
 		opt.Echo = provided.Echo
+		opt.IncludeRolloutTokens = provided.IncludeRolloutTokens
 		opt.IncludeRoutingMatrix = provided.IncludeRoutingMatrix
 		opt.R3TTLSeconds = provided.R3TTLSeconds
 		opt.Stop = provided.Stop

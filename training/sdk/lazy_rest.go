@@ -6,7 +6,8 @@ type SupportedModel struct {
 }
 
 type ServerCapabilitiesResponse struct {
-	SupportedModels []SupportedModel `json:"supported_models"`
+	SupportsCustomLossGraph bool             `json:"supports_custom_loss_graph,omitempty"`
+	SupportedModels         []SupportedModel `json:"supported_models"`
 }
 
 type TrainingRunsResponse struct {

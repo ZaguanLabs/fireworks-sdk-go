@@ -65,10 +65,10 @@ func TestBuildDeploymentBodyDefaults(t *testing.T) {
 	if body["description"] != DefaultDeploymentDescription {
 		t.Fatalf("body = %#v", body)
 	}
-	if body["enableHotLoad"] != true || body["forTraining"] != false {
+	if body["enableHotLoad"] != false || body["forTraining"] != false {
 		t.Fatalf("body = %#v", body)
 	}
-	if body["maxReplicaCount"] != 1 || body["acceleratorType"] != "NVIDIA_H200_141GB" || body["hotLoadBucketType"] != "FW_HOSTED" {
+	if body["maxReplicaCount"] != 1 || body["acceleratorType"] != "NVIDIA_H200_141GB" || body["hotLoadBucketType"] != nil {
 		t.Fatalf("body = %#v", body)
 	}
 	if placement := body["placement"].(map[string]any); placement["region"] != "US_OHIO_1" {
@@ -222,7 +222,7 @@ func TestCreateDeploymentPostsCorrectPathAndBody(t *testing.T) {
 	if !strings.Contains(seenPath, "deploymentId=dep-1") || !strings.Contains(seenPath, "skipShapeValidation=true") || !strings.Contains(seenPath, "disableSpeculativeDecoding=true") {
 		t.Fatalf("path = %q", seenPath)
 	}
-	if body["description"] != DefaultDeploymentDescription || body["enableHotLoad"] != true || body["forTraining"] != false {
+	if body["description"] != DefaultDeploymentDescription || body["enableHotLoad"] != false || body["forTraining"] != false {
 		t.Fatalf("body = %#v", body)
 	}
 }

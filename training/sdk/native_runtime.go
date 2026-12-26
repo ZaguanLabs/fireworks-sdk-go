@@ -7,6 +7,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"math/rand"
 	"net"
 	"net/http"
 	"regexp"
@@ -21,6 +22,9 @@ var regexpTrainingSessionName = regexp.MustCompile(`^accounts/[^/]+/trainingSess
 
 // NativeTrainingRuntime negotiates the training protocol with each trainer.
 type NativeTrainingRuntime struct {
+	lossMu           sync.Mutex
+	lossSequence     int64
+	lossIDs          map[string]string
 	sessionWire      trainerWire
 	modelWires       sync.Map
 	REST             *TrainingRestClient
@@ -36,10 +40,11 @@ func NewNativeTrainingRuntime(rest *TrainingRestClient, sessionID string) *Nativ
 }
 
 type NativeTrainingError struct {
-	Status    int
-	RequestID string
-	Category  string
-	Message   string
+	RetryAfter *time.Duration
+	Status     int
+	RequestID  string
+	Category   string
+	Message    string
 }
 
 func (e *NativeTrainingError) Error() string {
@@ -69,7 +74,11 @@ func (r *NativeTrainingRuntime) requestJSON(ctx context.Context, method, operati
 	if method == http.MethodGet {
 		response, err = r.REST.Get(ctx, "/api/v1/"+operation, headers)
 	} else {
-		response, err = r.REST.Post(ctx, "/api/v1/"+operation, body, headers)
+		timeout := HTTPWriteTimeout
+		if fields, ok := body.(map[string]any); ok && operation == "create_sampling_session" && fields["model_path"] != nil {
+			timeout = 150 * time.Second
+		}
+		response, err = r.REST.request(ctx, method, "/api/v1/"+operation, body, headers, timeout)
 	}
 	if err != nil {
 		return nil, err
@@ -121,7 +130,7 @@ func decodeTrainingResponse(response *http.Response, data []byte) (map[string]an
 		if refusal := tierRefusal(data, response.StatusCode); refusal != nil {
 			return nil, refusal
 		}
-		return result, &NativeTrainingError{Status: response.StatusCode, RequestID: response.Header.Get("X-Request-Id"), Message: ParseAPIErrorBody(data)}
+		return result, &NativeTrainingError{Status: response.StatusCode, RequestID: response.Header.Get("X-Request-Id"), Message: ParseAPIErrorBody(data), RetryAfter: ParseRetryAfter(response)}
 	}
 	if result == nil {
 		return nil, fmt.Errorf("training response must be an object")
@@ -171,10 +180,20 @@ func (r *NativeTrainingRuntime) readFuture(ctx context.Context, path string, hea
 			return nil, err
 		}
 	}
+	r.REST.freeTierNotice.observe(resp.StatusCode, resp.Header, data.Bytes())
 	if v2 {
 		return decodeProtobuf(resp, data.Bytes(), "retrieve_future", operation)
 	}
 	return decodeTrainingResponse(resp, data.Bytes())
+}
+
+func futureBackoff(retries int, retryAfter *time.Duration) time.Duration {
+	base := min(500*time.Millisecond<<min(retries, 10), 30*time.Second)
+	delay := time.Duration(float64(base) * (1 - 0.25*rand.Float64()))
+	if retryAfter != nil {
+		delay = max(delay, min(*retryAfter, time.Minute))
+	}
+	return delay
 }
 
 func (r *NativeTrainingRuntime) submit(ctx context.Context, operation string, body map[string]any) (map[string]any, error) {
@@ -222,13 +241,18 @@ func (r *NativeTrainingRuntime) submitTier(ctx context.Context, operation string
 		}
 		var failure *NativeTrainingError
 		var networkFailure net.Error
+		var retryAfter *time.Duration
 		backoff := false
 		switch {
 		case errors.As(err, &failure):
+			retryAfter = failure.RetryAfter
 			switch {
 			case failure.Status == 408:
 				badRequests = 0
+				delay = 0
+				progress.log(operation, id, body, result)
 			case failure.Status >= 500 && failure.Status < 600:
+				backoff = true
 			case failure.Status == 429 || (failure.Status == 409 && ShouldRetryServerlessCapacity409(r.REST.BaseURL()+"/api/v1/retrieve_future", []byte(failure.Message), r.REST.serverlessSupervised409Retry.Load())):
 				backoff = true
 			case failure.Status == 400 && badRequests < 3:
@@ -256,7 +280,7 @@ func (r *NativeTrainingRuntime) submitTier(ctx context.Context, operation string
 			return result, nil
 		}
 		if backoff {
-			delay = min(30*time.Second, time.Second<<min(connectionErrors, 5))
+			delay = futureBackoff(connectionErrors, retryAfter)
 			connectionErrors++
 		} else {
 			connectionErrors = 0
@@ -356,7 +380,7 @@ func (r *NativeTrainingRuntime) compute(ctx context.Context, op string, options 
 		row := map[string]any{}
 		for name, tensor := range tensors {
 			m := map[string]any{"dtype": tensor.DType, "data": tensor.Data}
-			if len(tensor.Shape) > 0 {
+			if tensor.Shape != nil {
 				m["shape"] = tensor.Shape
 			}
 			row[name] = m

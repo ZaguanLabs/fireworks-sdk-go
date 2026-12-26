@@ -281,7 +281,7 @@ func NewClient(opts ...ClientOption) (*Client, error) {
 		cfg.httpClientOwned = true
 	}
 
-	auth, err := newWorkloadIdentityAuth(cfg.workloadIdentity, cfg.apiKey, parsedBaseURL, httpClient)
+	auth, err := newWorkloadIdentityAuth(cfg.workloadIdentity, cfg.apiKey, parsedBaseURL, httpClient, cfg.accountID)
 	if err != nil {
 		return nil, err
 	}
@@ -325,7 +325,7 @@ func (c *Client) WithOptions(opts ...ClientOption) (*Client, error) {
 		maxRetries:      c.maxRetries,
 	}
 	if c.workloadIdentity != nil {
-		cfg.workloadIdentity = &c.workloadIdentity.config
+		cfg.workloadIdentity = &c.workloadIdentity.source
 	}
 	for _, opt := range opts {
 		if opt != nil {
@@ -373,8 +373,8 @@ func (c *Client) WithOptions(opts ...ClientOption) (*Client, error) {
 	}
 
 	auth := c.workloadIdentity
-	if auth == nil || cfg.workloadIdentity != &auth.config || cfg.baseURL != c.baseURL.String() || cfg.httpClient != c.httpClient || cfg.apiKey != "" {
-		auth, err = newWorkloadIdentityAuth(cfg.workloadIdentity, cfg.apiKey, parsedBaseURL, cfg.httpClient)
+	if auth == nil || cfg.workloadIdentity != &auth.source || cfg.accountID != c.accountID || cfg.baseURL != c.baseURL.String() || cfg.httpClient != c.httpClient || cfg.apiKey != "" {
+		auth, err = newWorkloadIdentityAuth(cfg.workloadIdentity, cfg.apiKey, parsedBaseURL, cfg.httpClient, cfg.accountID)
 		if err != nil {
 			return nil, err
 		}

@@ -98,7 +98,7 @@ func retainedReason(failure map[string]any) bool {
 		return false
 	}
 	switch failure["parser_reason_code"] {
-	case "tool_missing_name", "tool_unknown_name", "tool_arguments_invalid_json", "tool_arguments_not_object":
+	case "tool_missing_name", "tool_unknown_name", "tool_invalid_json", "tool_arguments_invalid_json", "tool_arguments_not_object":
 		return true
 	case "tool_invalid_argument":
 		return closed

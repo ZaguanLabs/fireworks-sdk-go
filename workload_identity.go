@@ -26,6 +26,7 @@ type SubjectTokenProvider struct {
 }
 
 type WorkloadIdentity struct {
+	AccountID          string
 	TokenExchangeURL   string
 	Provider           SubjectTokenProvider
 	IdentityProviderID string
@@ -89,9 +90,11 @@ func AzureFederatedTokenProvider(path string) (SubjectTokenProvider, error) {
 
 type workloadIdentityAuth struct {
 	lastRejectionRefresh time.Time
-	config               WorkloadIdentity
-	endpoint             string
-	http                 *http.Client
+	// Keep bare selectors so WithOptions can qualify them for a new account.
+	source   WorkloadIdentity
+	config   WorkloadIdentity
+	endpoint string
+	http     *http.Client
 
 	mu         sync.Mutex
 	key        string
@@ -101,7 +104,7 @@ type workloadIdentityAuth struct {
 
 type workloadIdentityRequestKey struct{}
 
-func newWorkloadIdentityAuth(config *WorkloadIdentity, apiKey string, base *url.URL, transport *http.Client) (*workloadIdentityAuth, error) {
+func newWorkloadIdentityAuth(config *WorkloadIdentity, apiKey string, base *url.URL, transport *http.Client, accountIDs ...string) (*workloadIdentityAuth, error) {
 	if config == nil {
 		return nil, nil
 	}
@@ -137,7 +140,11 @@ func newWorkloadIdentityAuth(config *WorkloadIdentity, apiKey string, base *url.
 	client := *transport
 	client.Timeout = 10 * time.Second
 	client.CheckRedirect = func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse }
-	return &workloadIdentityAuth{config: *config, endpoint: endpoint.String(), http: &client}, nil
+	resolved := *config
+	if err := resolved.qualifySelectors(accountIDs...); err != nil {
+		return nil, err
+	}
+	return &workloadIdentityAuth{source: *config, config: resolved, endpoint: endpoint.String(), http: &client}, nil
 }
 
 func (a *workloadIdentityAuth) token(ctx context.Context) (string, error) {
@@ -345,4 +352,38 @@ func (a *WorkloadIdentityAuth) RefreshAfterRejection(ctx context.Context, reject
 
 func WithTokenExchangeURL(endpoint string) ClientOption {
 	return func(c *clientConfig) { c.tokenExchangeURL = endpoint }
+}
+
+func (id *WorkloadIdentity) qualifySelectors(accountIDs ...string) error {
+	selectors := []struct {
+		field      *string
+		collection string
+	}{{&id.IdentityProviderID, "workloadIdentityBindings"}, {&id.ServiceAccountID, "users"}}
+	account := id.AccountID
+	for _, s := range selectors {
+		parts := strings.Split(*s.field, "/")
+		if account == "" && len(parts) == 4 && parts[0] == "accounts" && parts[2] == s.collection && parts[3] != "" {
+			account = parts[1]
+		}
+	}
+	if account == "" && len(accountIDs) > 0 {
+		account = accountIDs[0]
+	}
+	if account == "" {
+		account = os.Getenv("FIREWORKS_ACCOUNT_ID")
+	}
+	account = strings.TrimSpace(account)
+	if strings.Contains(account, "/") {
+		return &WorkloadIdentityError{Message: "account_id must be a bare account ID"}
+	}
+	for _, s := range selectors {
+		if *s.field == "" || strings.Contains(*s.field, "/") {
+			continue
+		}
+		if account == "" {
+			return &WorkloadIdentityError{Message: "bare workload identity selectors require an account_id"}
+		}
+		*s.field = "accounts/" + account + "/" + s.collection + "/" + *s.field
+	}
+	return nil
 }

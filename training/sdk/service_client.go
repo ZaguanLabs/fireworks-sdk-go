@@ -475,6 +475,7 @@ func (c *FiretitanServiceClient) CreateSamplingClient(ctx context.Context, model
 	if len(clients) == 1 {
 		format = clients[0].RoutingMatrixFormat
 		store = clients[0].R3StoreID
+		sampler.DeploymentSampler.RolloutTokensSupported = clients[0].RolloutTokensSupported()
 	} else {
 		for _, client := range clients {
 			if client.RoutingMatrixFormat == RoutingParquetV1 {
@@ -495,6 +496,7 @@ func (c *FiretitanServiceClient) CreateSamplingClientForTraining(ctx context.Con
 		return nil, err
 	}
 	sampler.DeploymentSampler.NegotiateRoutingMatrixFormat(training.RoutingMatrixFormat, training.R3StoreID)
+	sampler.DeploymentSampler.RolloutTokensSupported = training.RolloutTokensSupported()
 	return sampler, nil
 }
 func (c *FiretitanServiceClient) createSamplingClient(ctx context.Context, modelPath string, tokenizer DeploymentTokenizer, controller SamplingConcurrencyController, deploymentSampler ...*DeploymentSampler) (*FiretitanSamplingClient, error) {
@@ -818,6 +820,9 @@ type CreateLoraTrainingClientOptions struct {
 }
 
 type FiretitanTrainingClient struct {
+	SupportsRolloutTokensReferences  bool
+	SupportsCustomLossGraph          bool
+	inflightVersion                  int64
 	SupportsReinforce                bool
 	SupportsMCScoreCentering         bool
 	SupportsTopKScoreCentering       bool
@@ -1740,10 +1745,6 @@ func (c *FiretitanTrainingClient) SaveWeightsAndHotload(ctx context.Context, nam
 	return SaveSamplerResult{Path: snapshotName, SnapshotName: snapshotName}, nil
 }
 
-func (c *FiretitanTrainingClient) SaveWeightsAndGetSamplingClient(context.Context, string, DeploymentTokenizer, ...string) (*FiretitanSamplingClient, error) {
-	return nil, fmt.Errorf("%s", SamplingClientFromTrainerMessage)
-}
-
 func (c *FiretitanTrainingClient) RequiresInitialSamplerSync() bool {
 	return c != nil && c.SyncState.RequiresInitialSync()
 }
@@ -1789,6 +1790,7 @@ func (c *FiretitanTrainingClient) CreateSamplingClient(ctx context.Context, mode
 		return nil, err
 	}
 	sampler.DeploymentSampler = sampler.DeploymentSampler.CopyForR3Binding(c.RoutingMatrixFormat, c.R3StoreID)
+	sampler.DeploymentSampler.RolloutTokensSupported = c.RolloutTokensSupported()
 	return sampler, nil
 }
 

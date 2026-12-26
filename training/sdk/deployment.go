@@ -119,7 +119,24 @@ func DeploymentConfigFromTrainingProfile(deploymentID, baseModel string, profile
 	return config, nil
 }
 
+func (c DeploymentConfig) hotLoadSettings() (bucket, trainer string) {
+	if c.HotLoadBucketType != nil {
+		bucket = strings.ToUpper(strings.TrimSpace(*c.HotLoadBucketType))
+	}
+	return bucket, strings.TrimSpace(c.HotLoadTrainerJob)
+}
+
 func (c DeploymentConfig) Validate() error {
+	bucket, trainer := c.hotLoadSettings()
+	if c.EnableHotLoad != nil && *c.EnableHotLoad != (trainer != "" || bucket != "") {
+		return fmt.Errorf("enable_hot_load must agree with the trainer or bucket configuration")
+	}
+	if trainer != "" && bucket != "" && bucket != "FW_HOSTED" {
+		return fmt.Errorf("trainer hot load requires FW_HOSTED or an omitted bucket type")
+	}
+	if bucket == "FW_HOSTED" && trainer == "" && c.ExtraValues["pooled_checkpoint_scope"] != "true" {
+		return fmt.Errorf("FW_HOSTED hot load requires the full trainer resource name")
+	}
 	if err := validateDraftSpec(c.DraftModel, c.DraftTokenCount, c.DisableSpeculativeDecoding); err != nil {
 		return err
 	}
@@ -440,15 +457,8 @@ func BuildDeploymentBody(config DeploymentConfig, resolvedRegion ...string) map[
 	if acceleratorType == "" {
 		acceleratorType = "NVIDIA_H200_141GB"
 	}
-	hotLoadBucketType := config.HotLoadBucketType
-	if hotLoadBucketType == nil {
-		defaultHotLoadBucketType := "FW_HOSTED"
-		hotLoadBucketType = &defaultHotLoadBucketType
-	}
-	enableHotLoad := true
-	if config.EnableHotLoad != nil {
-		enableHotLoad = *config.EnableHotLoad
-	}
+	bucket, trainer := config.hotLoadSettings()
+	enableHotLoad := bucket != "" || trainer != ""
 
 	body := map[string]any{
 		"baseModel":       config.BaseModel,
@@ -467,11 +477,11 @@ func BuildDeploymentBody(config DeploymentConfig, resolvedRegion ...string) map[
 	if region != "" {
 		body["placement"] = map[string]any{"region": region}
 	}
-	if *hotLoadBucketType != "" {
-		body["hotLoadBucketType"] = *hotLoadBucketType
+	if bucket != "" {
+		body["hotLoadBucketType"] = bucket
 	}
-	if config.HotLoadTrainerJob != "" {
-		body["hotLoadTrainerJob"] = config.HotLoadTrainerJob
+	if trainer != "" {
+		body["hotLoadTrainerJob"] = trainer
 	}
 	if config.HotLoadTransitionType != "" {
 		transitionType, _ := NormalizeHotLoadTransitionType(config.HotLoadTransitionType)

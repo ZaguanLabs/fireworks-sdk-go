@@ -24,6 +24,8 @@ var (
 )
 
 type TrainingRestClient struct {
+	freeTierNotice               rateLimitNotice
+	defaultHTTPClient            bool
 	credentials                  *trainingCredentials
 	serverlessSupervised409Retry atomic.Bool
 	apiKey                       string
@@ -78,6 +80,7 @@ func NewTrainingRestClient(apiKey, baseURL string, opts ...TrainingRestClientOpt
 	}
 	c.baseVerifySSL = c.VerifyForURL(c.baseURL)
 	if c.httpClient == nil {
+		c.defaultHTTPClient = true
 		c.httpClient = trainingHTTPClient(c.baseVerifySSL, time.Minute)
 	}
 	if c.credentials == nil {
@@ -247,6 +250,11 @@ func (c *TrainingRestClient) requestWithRetry(ctx context.Context, method, path 
 	}
 	requestURL := c.baseURL + path
 	client := c.httpClient
+	if c.defaultHTTPClient && path == "/api/v1/create_sampling_session" && timeout > client.Timeout {
+		copy := *client
+		copy.Timeout = timeout
+		client = &copy
+	}
 	if c.VerifyForURL(requestURL) != c.baseVerifySSL {
 		client = trainingHTTPClient(c.VerifyForURL(requestURL), timeout)
 	}
@@ -268,6 +276,7 @@ func (c *TrainingRestClient) requestWithRetry(ctx context.Context, method, path 
 			if readErr != nil {
 				return nil, readErr
 			}
+			c.freeTierNotice.observe(resp.StatusCode, resp.Header, data)
 			if refusal := trainingRefusal(resp, data); refusal != nil {
 				return nil, refusal
 			}

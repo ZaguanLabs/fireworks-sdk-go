@@ -86,3 +86,39 @@ func TestWorkloadIdentityEndpointPrecedence(t *testing.T) {
 		t.Fatal("accepted remote cleartext credential exchange")
 	}
 }
+
+func TestWorkloadIdentitySelectorResolution(t *testing.T) {
+	t.Setenv("FIREWORKS_ACCOUNT_ID", "env")
+	id := WorkloadIdentity{Provider: EnvTokenProvider("TEST_SUBJECT", "jwt"), IdentityProviderID: "provider", ServiceAccountID: "accounts/other/users/alice"}
+	c, err := NewClient(WithWorkloadIdentity(id), WithDefaultAccountID("default"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer c.Close()
+	if c.workloadIdentity.config.IdentityProviderID != "accounts/other/workloadIdentityBindings/provider" || id.IdentityProviderID != "provider" {
+		t.Fatal("sibling selector qualification")
+	}
+	id.AccountID = "bad/path"
+	if _, err := NewClient(WithWorkloadIdentity(id)); err == nil {
+		t.Fatal("accepted qualified account id")
+	}
+	id.ServiceAccountID = "alice"
+	id.AccountID = ""
+	original, err := NewClient(WithWorkloadIdentity(id), WithDefaultAccountID("one"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer original.Close()
+	clone, err := original.WithOptions(WithDefaultAccountID("two"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer clone.Close()
+	if original.workloadIdentity.config.ServiceAccountID != "accounts/one/users/alice" || clone.workloadIdentity.config.ServiceAccountID != "accounts/two/users/alice" {
+		t.Fatal("account change did not requalify bare selectors independently")
+	}
+	id.AccountID = "explicit"
+	if err := id.qualifySelectors("default"); err != nil || id.ServiceAccountID != "accounts/explicit/users/alice" {
+		t.Fatal(id.ServiceAccountID, err)
+	}
+}

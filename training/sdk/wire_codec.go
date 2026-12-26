@@ -47,6 +47,8 @@ func decodeWireFields(value any, msg proto.Message) error {
 
 func trainingMessage(operation string) proto.Message {
 	switch operation {
+	case "create_custom_loss":
+		return &pb.CreateCustomLossRequest{}
 	case "create_session":
 		return &pb.CreateSessionRequest{}
 	case "session_heartbeat":
@@ -131,6 +133,9 @@ func wireTelemetry(events []any) error {
 // Convert the public JSON field names only for control messages. Binary tensors
 // are encoded separately so integer IDs never pass through a float64.
 func wireRequest(op string, body any) (proto.Message, map[string]string, error) {
+	if op == "create_custom_loss" {
+		return customLossWire(body)
+	}
 	msg := trainingMessage(op)
 	headers := map[string]string{}
 	if msg == nil {
@@ -293,8 +298,10 @@ func wireConfig(value any) (*pb.ConfigValue, error) {
 		out.Kind = &pb.ConfigValue_BoolValue{BoolValue: v}
 	case string:
 		out.Kind = &pb.ConfigValue_StringValue{StringValue: v}
-	case int64:
-		out.Kind = &pb.ConfigValue_IntValue{IntValue: v}
+	case int, int8, int16, int32, int64:
+		out.Kind = &pb.ConfigValue_IntValue{IntValue: reflect.ValueOf(v).Int()}
+	case float32:
+		out.Kind = &pb.ConfigValue_FloatValue{FloatValue: float64(v)}
 	case float64:
 		out.Kind = &pb.ConfigValue_FloatValue{FloatValue: v}
 	case json.Number:
@@ -355,10 +362,7 @@ func checkTensorShape(shape []int64, size int) error {
 }
 
 func encodeTensor(t TensorData) (*pb.Tensor, error) {
-	if t.SparseColIndices != nil || t.SparseCrowIndices != nil {
-		return nil, &V2UnsupportedError{"sparse tensors"}
-	}
-	out := &pb.Tensor{}
+	out := &pb.Tensor{IsScalar: t.Shape != nil && len(t.Shape) == 0}
 	for _, dim := range t.Shape {
 		out.Shape = append(out.Shape, int64(dim))
 	}
@@ -374,6 +378,13 @@ func encodeTensor(t TensorData) (*pb.Tensor, error) {
 			if err = json.Unmarshal(b, &values); err != nil {
 				return nil, err
 			}
+		}
+		values, err := expandCSR(t, values)
+		if err != nil {
+			return nil, err
+		}
+		if out.IsScalar && len(values) != 1 {
+			return nil, fmt.Errorf("scalar tensor requires exactly one value")
 		}
 		if err := checkTensorShape(out.Shape, len(values)); err != nil {
 			return nil, err
@@ -396,6 +407,13 @@ func encodeTensor(t TensorData) (*pb.Tensor, error) {
 			if err = json.Unmarshal(b, &values); err != nil {
 				return nil, err
 			}
+		}
+		values, err := expandCSR(t, values)
+		if err != nil {
+			return nil, err
+		}
+		if out.IsScalar && len(values) != 1 {
+			return nil, fmt.Errorf("scalar tensor requires exactly one value")
 		}
 		if err := checkTensorShape(out.Shape, len(values)); err != nil {
 			return nil, err
@@ -445,11 +463,32 @@ func decodeTensor(t *pb.Tensor) (TensorData, error) {
 	default:
 		return out, fmt.Errorf("unknown wire dtype %d", t.Dtype)
 	}
+	if t.IsScalar {
+		if len(t.Shape) != 0 || size != 1 {
+			return TensorData{}, fmt.Errorf("invalid scalar tensor")
+		}
+		out.Shape = []int{}
+	}
 	return out, checkTensorShape(t.Shape, size)
 }
 
 func encodeDatum(d TrainingDatum) (*pb.Datum, error) {
 	out := &pb.Datum{LossFnInputs: map[string]*pb.Tensor{}}
+	if d.Advantage != nil {
+		if _, found := d.LossFnInputs["advantages"]; found {
+			return nil, fmt.Errorf("scalar advantage conflicts with per-token advantages")
+		}
+		v := float32(*d.Advantage)
+		if math.IsInf(float64(v), 0) || math.IsNaN(float64(v)) {
+			return nil, fmt.Errorf("advantage must be finite")
+		}
+		out.Advantage = &v
+	}
+	if raw := d.ModelInput["rollout_tokens_references"]; raw != nil {
+		if _, err := ValidateRolloutTokensReferences(raw, "", time.Time{}, 0); err != nil {
+			return nil, err
+		}
+	}
 	for name, tensor := range d.LossFnInputs {
 		t, err := encodeTensor(tensor)
 		if err != nil {
@@ -462,7 +501,7 @@ func encodeDatum(d TrainingDatum) (*pb.Datum, error) {
 			return nil, &V2UnsupportedError{k}
 		}
 	}
-	for key, field := range map[string]**pb.References{"routing_references": &out.Routing, "sampling_mask_references": &out.SamplingMask, "sample_extra_references": &out.SampleExtra} {
+	for key, field := range map[string]**pb.References{"rollout_tokens_references": &out.RolloutTokens, "routing_references": &out.Routing, "sampling_mask_references": &out.SamplingMask, "sample_extra_references": &out.SampleExtra} {
 		if ref := d.ModelInput[key]; ref != nil {
 			*field = &pb.References{}
 			if err := decodeWireFields(ref, *field); err != nil {
@@ -482,6 +521,9 @@ func encodeDatum(d TrainingDatum) (*pb.Datum, error) {
 	}
 	if err = json.Unmarshal(raw, &chunks); err != nil {
 		return nil, err
+	}
+	if len(chunks) > 0 && out.RolloutTokens != nil {
+		return nil, fmt.Errorf("rollout references cannot accompany chunks")
 	}
 	for _, chunk := range chunks {
 		c := &pb.Chunk{}
@@ -539,4 +581,37 @@ func encodeTrainingData(op string, body map[string]any) (*pb.TrainingRequest, er
 		req.Data = append(req.Data, datum)
 	}
 	return req, nil
+}
+
+// expandCSR uses the upstream bound and accumulates duplicate column entries.
+func expandCSR[T int64 | float32](t TensorData, values []T) ([]T, error) {
+	if t.SparseCrowIndices == nil && t.SparseColIndices == nil {
+		return values, nil
+	}
+	bad := &V2UnsupportedError{"invalid or oversized sparse CSR tensor"}
+	if len(t.Shape) != 2 || t.SparseCrowIndices == nil || t.SparseColIndices == nil {
+		return nil, bad
+	}
+	rows, cols := t.Shape[0], t.Shape[1]
+	crow, col := t.SparseCrowIndices, t.SparseColIndices
+	if rows < 0 || cols < 0 || cols != 0 && rows > (64<<20)/cols || len(crow) != rows+1 || len(col) != len(values) || crow[0] != 0 || crow[rows] != len(values) {
+		return nil, bad
+	}
+	for i := 1; i < len(crow); i++ {
+		if crow[i] < crow[i-1] {
+			return nil, bad
+		}
+	}
+	for _, j := range col {
+		if j < 0 || j >= cols {
+			return nil, bad
+		}
+	}
+	out := make([]T, rows*cols)
+	for i := 0; i < rows; i++ {
+		for j := crow[i]; j < crow[i+1]; j++ {
+			out[i*cols+col[j]] += values[j]
+		}
+	}
+	return out, nil
 }

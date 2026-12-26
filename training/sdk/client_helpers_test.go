@@ -121,10 +121,10 @@ func TestResolveCheckpointPath(t *testing.T) {
 }
 
 func TestSamplingClientFromTrainerMessage(t *testing.T) {
-	if !strings.Contains(SamplingClientFromTrainerMessage, "does not support save_weights_and_get_sampling_client") {
+	if !strings.Contains(SamplingClientFromTrainerMessage, "SaveWeightsAndGetSamplingClient") {
 		t.Fatalf("message = %q", SamplingClientFromTrainerMessage)
 	}
-	if !strings.Contains(SamplingClientFromTrainerMessage, "separate hot-load inference deployment") {
+	if !strings.Contains(SamplingClientFromTrainerMessage, "serverless training session") {
 		t.Fatalf("message = %q", SamplingClientFromTrainerMessage)
 	}
 }

@@ -2300,7 +2300,6 @@ type ReinforcementFineTuningStep struct {
 	EvalAutoCarveout       *bool                                              `json:"evalAutoCarveout,omitempty"`
 	EvaluationDataset      *string                                            `json:"evaluationDataset,omitempty"`
 	ForwardOnly            *bool                                              `json:"forwardOnly,omitempty"`
-	HotLoadDeploymentID    *string                                            `json:"hotLoadDeploymentId,omitempty"`
 	JobProgress            *ReinforcementFineTuningStepJobProgress            `json:"jobProgress,omitempty"`
 	KeepAlive              *bool                                              `json:"keepAlive,omitempty"`
 	LossConfig             *SharedReinforcementLearningLossConfig             `json:"lossConfig,omitempty"`
@@ -2333,7 +2332,6 @@ type ReinforcementFineTuningStepCreateParams struct {
 	EvalAutoCarveout       any                                                           `json:"evalAutoCarveout,omitempty"`
 	EvaluationDataset      string                                                        `json:"evaluationDataset,omitempty"`
 	ForwardOnly            any                                                           `json:"forwardOnly,omitempty"`
-	HotLoadDeploymentID    string                                                        `json:"hotLoadDeploymentId,omitempty"`
 	KeepAlive              any                                                           `json:"keepAlive,omitempty"`
 	LossConfig             SharedParamsReinforcementLearningLossConfig                   `json:"lossConfig,omitempty"`
 	NodeCount              any                                                           `json:"nodeCount,omitempty"`

@@ -185,6 +185,10 @@ func (c *FiretitanTrainingClient) Forward(ctx context.Context, data []TrainingDa
 }
 
 type samplerHandleState struct {
+	CacheNamespace            string            `json:"cache_namespace,omitempty"`
+	MinWeightVersion          *int64            `json:"min_weight_version,omitempty"`
+	Inflight                  bool              `json:"inflight,omitempty"`
+	RolloutTokensSupported    bool              `json:"rollout_tokens_supported,omitempty"`
 	BackendManagedConcurrency bool              `json:"backend_managed_concurrency,omitempty"`
 	InferenceURL              string            `json:"inference_url"`
 	Model                     string            `json:"model"`
@@ -213,6 +217,10 @@ func (c *FiretitanSamplingClient) GetSamplerHandle() (string, error) {
 	}
 	s := c.DeploymentSampler
 	state := samplerHandleState{BackendManagedConcurrency: s.ConcurrencyController == nil, InferenceURL: s.InferenceURL, Model: s.Model, AdditionalHeaders: map[string]string{}, RequestContext: cleanSamplingContext(s.RequestContext)}
+	state.CacheNamespace = s.CacheNamespace
+	state.MinWeightVersion = s.MinWeightVersion
+	state.Inflight = s.Inflight
+	state.RolloutTokensSupported = s.RolloutTokensSupported
 	for key, value := range s.AdditionalHeaders {
 		if !credentialHeader(key) {
 			state.AdditionalHeaders[key] = value
@@ -286,6 +294,13 @@ func samplingClientFromHandle(handle, key string, id *WorkloadIdentity, tokenize
 		sampler.NegotiateRoutingMatrixFormat(RoutingParquetV1, *state.R3StoreID)
 	}
 	sampler.r3BindingRequired = state.R3BindingRequired
+	if state.MinWeightVersion != nil && *state.MinWeightVersion < 0 {
+		return nil, fmt.Errorf("minimum weight version must be nonnegative")
+	}
+	sampler.MinWeightVersion = state.MinWeightVersion
+	sampler.CacheNamespace = state.CacheNamespace
+	sampler.Inflight = state.Inflight
+	sampler.RolloutTokensSupported = state.RolloutTokensSupported
 	sampler.RequestContext = cleanSamplingContext(state.RequestContext)
 	return NewFiretitanSamplingClient(sampler), nil
 }

@@ -222,6 +222,9 @@ func (c *FiretitanTrainingClient) ForwardProjectionFuture(ctx context.Context, d
 	return submitTrainingFuture(c, ctx, func(ctx context.Context) (ForwardBackwardOutput, error) { return c.ForwardProjection(ctx, data) })
 }
 func (c *FiretitanTrainingClient) ForwardBackwardCustom(ctx context.Context, data []TrainingDatum, loss CustomTensorLoss, output string, pooling EmbeddingPooling) (ForwardBackwardOutput, error) {
+	if output == "logprobs" {
+		return c.forwardBackwardLogprobs(ctx, data, loss)
+	}
 	ctx, operationDone, operationErr := c.beginOperation(ctx)
 	if operationErr != nil {
 		return ForwardBackwardOutput{}, operationErr

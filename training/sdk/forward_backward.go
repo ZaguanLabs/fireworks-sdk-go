@@ -18,6 +18,7 @@ const (
 type LossFn string
 
 const (
+	LossFnCustom             LossFn = "custom"
 	LossFnCrossEntropy       LossFn = "cross_entropy"
 	LossFnDAPO               LossFn = "dapo"
 	LossFnGSPO               LossFn = "gspo"
@@ -36,10 +37,10 @@ func FireworksBuiltinLossFns() []LossFn {
 func NormalizeLossFn(lossFn string) (LossFn, error) {
 	normalized := LossFn(strings.ToLower(strings.TrimSpace(lossFn)))
 	switch normalized {
-	case LossFnCrossEntropy, LossFnDAPO, LossFnGSPO, LossFnDPPO, LossFnReinforce, LossFnImportanceSampling, LossFnPPO, LossFnCISPO, LossFnDRO:
+	case LossFnCustom, LossFnCrossEntropy, LossFnDAPO, LossFnGSPO, LossFnDPPO, LossFnReinforce, LossFnImportanceSampling, LossFnPPO, LossFnCISPO, LossFnDRO:
 		return normalized, nil
 	default:
-		return "", fmt.Errorf("unknown loss_fn %q; expected one of: cross_entropy, dapo, gspo, dppo, reinforce, importance_sampling, ppo, cispo, dro", lossFn)
+		return "", fmt.Errorf("unknown loss_fn %q; expected one of: custom, cross_entropy, dapo, gspo, dppo, reinforce, importance_sampling, ppo, cispo, dro", lossFn)
 	}
 }
 
@@ -59,7 +60,20 @@ type TensorData struct {
 	Shape             []int  `json:"shape,omitempty"`
 }
 
+// An explicit empty shape denotes a scalar. An omitted shape denotes a vector.
+func (t TensorData) MarshalJSON() ([]byte, error) {
+	type wire TensorData
+	if t.Shape == nil {
+		return json.Marshal(wire(t))
+	}
+	return json.Marshal(struct {
+		wire
+		Shape []int `json:"shape"`
+	}{wire(t), t.Shape})
+}
+
 type TrainingDatum struct {
+	Advantage    *float64              `json:"advantage,omitempty"`
 	LossFnInputs map[string]TensorData `json:"loss_fn_inputs,omitempty"`
 	ModelInput   map[string]any        `json:"model_input,omitempty"`
 }
@@ -167,6 +181,13 @@ func R3RequestIssues(data []TrainingDatum) []string {
 }
 
 func modelInputPositionCount(modelInput map[string]any) (int, bool) {
+	if raw := modelInput["rollout_tokens_references"]; raw != nil {
+		refs, err := ParseRoutingReferences(raw)
+		if err != nil {
+			return 0, false
+		}
+		return refs.Length - 1, true
+	}
 	chunks, ok := modelInput["chunks"].([]map[string]any)
 	if !ok {
 		if raw, rawOK := modelInput["chunks"].([]any); rawOK {

@@ -365,6 +365,47 @@ fmt.Println(policy.ModelID)
 
 Open the fresh session from one owner. The service verifies the marker and unbound state, sends heartbeats and shares model sequence counters across clients. Closing it ends the heartbeats. Restore sampler handles with `FiretitanSamplingClientFromHandle` and the receiving process's key.
 
+## Sampling and custom losses
+
+Use the training client from the reserved session example to publish ephemeral weights. Leave the name empty in inflight mode. Each sampler carries a minimum weight version and its own prompt-cache namespace. For a pinned snapshot, pass a checkpoint name and omit the mode.
+
+```go
+sampler, err := policy.SaveWeightsAndGetSamplingClient(ctx, "", nil, sdk.SamplingKindInflight)
+if err != nil {
+	return err
+}
+params := sdk.FiretitanSamplingParams{IncludeRolloutTokens: sampler.RolloutTokensSupported()}
+result, err := sampler.Sample(ctx, promptIDs, 1, params)
+if err != nil {
+	return err
+}
+fmt.Println(result)
+```
+
+With shared storage and a compatible v2 trainer, pass a completion's `RolloutTokensReferences` to `sdk.ModelInputFromRolloutTokens`. A trajectory of L tokens covers L−1 input positions. If references are missing, check `RolloutTokensUnavailableReason` before using the token IDs. Use `sdk.ValidateRolloutTokensReferences(refs, store, time.Now(), minTTL)` to check expiration before a long queue wait.
+
+Custom losses use explicit tensor operations. This example sums the log probabilities and reports the total as a metric. The first input is always `logprobs`. Supply matching `target_tokens` in each training datum.
+
+```go
+inputs := []sdk.CustomLossInput{{Name: "logprobs", Rank: 1}}
+graph := sdk.CustomLossGraph{Nodes: []sdk.CustomLossNode{
+	{Op: "placeholder", Name: "logprobs", Target: "logprobs"},
+	{Op: "call_method", Name: "total", Target: "sum", Args: []any{sdk.LossRef("logprobs")}},
+	sdk.LossOutput("total", map[string]string{"custom/total:sum": "total"}),
+}}
+loss, err := policy.CreateCustomLoss(ctx, "total_logprob", inputs, graph)
+if err != nil {
+	return err
+}
+out, err := policy.ForwardBackwardCustomLoss(ctx, batch, loss)
+if err != nil {
+	return err
+}
+fmt.Println(out)
+```
+
+Reuse the handle within the same session. For trainers without graph support, pass a `sdk.CustomTensorLoss` callback as the last argument to `CreateCustomLoss`. The callback computes gradients locally. The Go client has no PyTorch tracing or automatic differentiation dependency.
+
 ## Training tokenizers
 
 Set `FiretitanProvisioningConfig.TokenizerModel` and call `policy.GetTokenizer(ctx, sdk.TokenizerOptions{})` to load the trainer's tokenizer. `LoadFastTokenizer` also opens a local saved `tokenizer.json` directory or a Hugging Face repository directly. For chat templates that iterate over tool fields, `RenderChatJSON` preserves the key order in caller-supplied JSON. Call `Close()` on a `*sdk.FastTokenizer` when the deployment finishes using it.

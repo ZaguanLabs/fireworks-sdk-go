@@ -17,6 +17,8 @@ training/sdk/client_helpers.go
 training/sdk/comms.go
 training/sdk/constants.go
 training/sdk/credentials.go
+training/sdk/custom_loss.go
+training/sdk/custom_loss_ops.json
 training/sdk/deployment.go
 training/sdk/embedding.go
 training/sdk/errors.go
@@ -29,6 +31,7 @@ training/sdk/future_facade.go
 training/sdk/internal/hftokenizer/THIRD_PARTY_NOTICES.txt
 training/sdk/internal/hftokenizer/tokenizer.wasm
 training/sdk/internal/wire/training_v2.pb.go
+training/sdk/inflight.go
 training/sdk/kimi_arguments.go
 training/sdk/kimi_bpe.go
 training/sdk/kimi_chat.go
@@ -59,6 +62,7 @@ training/sdk/reserved_session.go
 training/sdk/rest_client.go
 training/sdk/resume_helpers.go
 training/sdk/routing.go
+training/sdk/rollout_tokens.go
 training/sdk/routing_sampler.go
 training/sdk/sampling.go
 training/sdk/serverless_sampling.go

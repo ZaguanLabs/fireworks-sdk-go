@@ -43,6 +43,11 @@ func (s *DeploymentSampler) CopyForR3Binding(format RoutingMatrixFormat, store s
 		clone.CompletionRequester = s.CompletionRequester
 	}
 	clone.credentials = s.credentials
+	clone.freeTierNotice = s.freeTierNotice
+	clone.CacheNamespace = s.CacheNamespace
+	clone.Inflight = s.Inflight
+	clone.MinWeightVersion = s.MinWeightVersion
+	clone.RolloutTokensSupported = s.RolloutTokensSupported
 	clone.Tokenizer = s.Tokenizer
 	clone.ConcurrencyController = s.ConcurrencyController
 	clone.backendManagedConcurrency = s.backendManagedConcurrency
@@ -103,12 +108,39 @@ func (s *DeploymentSampler) routingRequest(ctx context.Context, payload map[stri
 		return nil, fmt.Errorf("r3_ttl_seconds must be a positive integer")
 	}
 	headers := s.completionHeaders(opts)
+	headers.Del(RolloutTokensFormatHeader)
+	if s.MinWeightVersion != nil {
+		if *s.MinWeightVersion < 0 {
+			return nil, fmt.Errorf("minimum weight version must be nonnegative")
+		}
+		headers.Set("Fireworks-Min-Weight-Version", strconv.FormatInt(*s.MinWeightVersion, 10))
+	}
+	if s.Inflight {
+		headers.Set("Fireworks-Inflight-Sampling", "1")
+	}
+	if s.CacheNamespace != "" {
+		key := s.CacheNamespace
+		if caller, _ := payload["prompt_cache_isolation_key"].(string); caller != "" {
+			key += ":" + caller
+		}
+		payload["prompt_cache_isolation_key"] = key
+	}
+	if _, ok := payload["rollout_tokens_format"]; ok {
+		return nil, fmt.Errorf("use IncludeRolloutTokens to request a rollout capture")
+	}
+	if opts.IncludeRolloutTokens {
+		images := reflect.ValueOf(payload["images"])
+		if payload["logprobs"] != true || payload["prediction"] != nil || payload["speculation"] != nil || payload["return_token_ids_only"] == true || (images.IsValid() && (images.Kind() != reflect.Slice || images.Len() != 0)) {
+			return nil, fmt.Errorf("rollout capture requires logprobs and ordinary text decoding")
+		}
+		headers.Set(RolloutTokensFormatHeader, "parquet_v1")
+	}
 	if err := normalizeCaptureFormats(payload); err != nil {
 		return nil, err
 	}
 	routing, _ := payload["include_routing_matrix"].(bool)
 	capture := payload["top_sampling_format"] == "parquet_v1" || payload["sample_extra_format"] == "parquet_v1" || payload["sampling_mask"] == "parquet_v1"
-	if !routing && !capture {
+	if !routing && !capture && !opts.IncludeRolloutTokens {
 		return headers, nil
 	}
 	format, store, required := s.routingBinding()
